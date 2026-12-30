@@ -9,8 +9,9 @@ Run: python -X utf8 scripts/seed_users.py
 """
 
 import asyncio
-import sys
 import os
+import secrets
+import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -25,14 +26,14 @@ EMPLOYEES = [
     {
         "email": "rahul.ds@globaltech.com",
         "username": "Rahul",
-        "password": "Rahul@123",
+        "password_env": "SEED_RAHUL_PASSWORD",
         "role": "employee",
         "permitted_tables": ["employees", "sales_transactions", "stock_prices", "customer_profiles"],
     },
     {
         "email": "priya.fin@globaltech.com",
         "username": "Priya",
-        "password": "Priya@123",
+        "password_env": "SEED_PRIYA_PASSWORD",
         "role": "employee",
         "permitted_tables": ["q3_financials", "sales_transactions", "stock_prices", "orders"],
     },
@@ -65,16 +66,24 @@ async def seed():
             if user:
                 print(f"[SKIP] User '{emp['username']}' already exists (id={user.id})")
             else:
+                env_pw = os.environ.get(emp["password_env"], "").strip()
+                generated = False
+                password = env_pw
+                if not password:
+                    password = secrets.token_urlsafe(12)
+                    generated = True
                 user = User(
                     email=emp["email"],
                     username=emp["username"],
-                    hashed_password=hash_password(emp["password"]),
+                    hashed_password=hash_password(password),
                     role=emp["role"],
                 )
                 db.add(user)
                 await db.commit()
                 await db.refresh(user)
                 print(f"[+] Created user: {user.username} ({user.email}) role={user.role} id={user.id}")
+                if generated:
+                    print(f"    Temporary password (set {emp['password_env']} to override): {password}")
 
             # Grant permissions
             for table_name in emp["permitted_tables"]:

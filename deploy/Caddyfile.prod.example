@@ -1,0 +1,53 @@
+# EurekaX Production Reverse-Proxy Configuration (Caddy 2)
+# Replace eurekax.example.internal with your real internal DNS hostname.
+# Run backend & frontend strictly on loopback:
+#   Backend:  APP_HOST=127.0.0.1 APP_PORT=8000
+#   Frontend: HOSTNAME=127.0.0.1 PORT=3000
+
+eurekax.example.internal {
+	# Provide CA-signed cert & private key (restrict private key ACL to service account):
+	# tls C:\EurekaX_Offline_Workspace\EurekaX\certs\eurekax.crt C:\EurekaX_Offline_Workspace\EurekaX\certs\eurekax.key
+
+	request_body {
+		max_size 64MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	log {
+		output file C:\EurekaX_Offline_Workspace\EurekaX\logs\caddy-access.log
+		format filter {
+			wrap json
+			fields {
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+			}
+		}
+	}
+
+	# API & SSE streaming (disable response buffering for token streaming)
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+			transport http {
+				read_timeout 600s
+			}
+		}
+	}
+
+	# WebSockets (HITL/agent streams)
+	handle /ws/* {
+		reverse_proxy 127.0.0.1:8000
+	}
+
+	# Next.js Frontend
+	handle {
+		reverse_proxy 127.0.0.1:3000
+	}
+}

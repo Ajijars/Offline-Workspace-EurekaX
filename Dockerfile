@@ -1,9 +1,12 @@
 # ============================================
 # EurekaX Backend — Dockerfile
-# Multi-stage build for smaller image size
+# Production image running as non-root user
 # ============================================
 
-FROM python:3.11-slim as base
+FROM python:3.11-slim AS base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
 # System dependencies for OCR and database
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -24,8 +27,12 @@ COPY app/ app/
 COPY scripts/ scripts/
 COPY secure_storage/ secure_storage/
 
-# Create runtime directories
-RUN mkdir -p uploads workspace sandbox data
+# Create runtime directories and run as non-root user
+RUN useradd --create-home --shell /bin/bash appuser \
+    && mkdir -p uploads workspace sandbox data qdrant_data \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 # Expose port
 EXPOSE 8000

@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # EurekaX - One-Click Zero-Config Project Launcher & Health Supervisor
 # ==============================================================================
 # Ensures:
@@ -27,14 +27,14 @@ Write-Host "[1/6] Configuring NVIDIA GPU acceleration..." -ForegroundColor Yello
 $env:OLLAMA_NUM_GPU = "999"
 $env:CUDA_VISIBLE_DEVICES = "0"
 $env:OLLAMA_FLASH_ATTENTION = "1"
-$env:OLLAMA_ORIGINS = "*"
+$env:OLLAMA_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000"
 
-# Persist to User environment for future sessions
+# Persist safe localhost-only GPU settings to User environment for future sessions
 try {
     [Environment]::SetEnvironmentVariable("OLLAMA_NUM_GPU", "999", "User")
     [Environment]::SetEnvironmentVariable("CUDA_VISIBLE_DEVICES", "0", "User")
     [Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "User")
-    [Environment]::SetEnvironmentVariable("OLLAMA_ORIGINS", "*", "User")
+    [Environment]::SetEnvironmentVariable("OLLAMA_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000", "User")
 } catch {}
 
 # Check for NVIDIA GPU
@@ -118,39 +118,45 @@ foreach ($port in $stalePorts) {
 }
 Start-Sleep -Seconds 1
 
-# ── 4. Synchronize Client-Server Architecture ──
-Write-Host "[4/6] Verifying client-server synchronization..." -ForegroundColor Yellow
-$srcApp = Join-Path $PROJECT_ROOT "app"
+# ── 4. Client-Server Architecture Notice ──
+Write-Host "[4/6] Checking client-server layout..." -ForegroundColor Yellow
 $dstApp = Join-Path $PROJECT_ROOT "client\app"
-$srcFront = Join-Path $PROJECT_ROOT "frontend\src\lib"
-$dstFront = Join-Path $PROJECT_ROOT "client\frontend\src\lib"
-
 if (Test-Path $dstApp) {
-    Copy-Item -Force "$srcApp\config.py" "$dstApp\config.py" -ErrorAction SilentlyContinue
-    Copy-Item -Force "$srcApp\services\llm_service.py" "$dstApp\services\llm_service.py" -ErrorAction SilentlyContinue
-    Copy-Item -Force "$srcApp\services\embedding_service.py" "$dstApp\services\embedding_service.py" -ErrorAction SilentlyContinue
-    Copy-Item -Force "$srcApp\agents\tools.py" "$dstApp\agents\tools.py" -ErrorAction SilentlyContinue
-    Copy-Item -Force "$srcApp\agents\code_agent.py" "$dstApp\agents\code_agent.py" -ErrorAction SilentlyContinue
+    Write-Host "  ⚠ Legacy client\ directory detected — NOT synced automatically (obsolete fork with security drift). Use canonical app/ and frontend/ only." -ForegroundColor DarkYellow
 }
-if (Test-Path $dstFront) {
-    Copy-Item -Force "$srcFront\constants.ts" "$dstFront\constants.ts" -ErrorAction SilentlyContinue
-    Copy-Item -Force "$srcFront\auth.ts" "$dstFront\auth.ts" -ErrorAction SilentlyContinue
-    Copy-Item -Force "$srcFront\resilientFetch.ts" "$dstFront\resilientFetch.ts" -ErrorAction SilentlyContinue
-}
-Write-Host "  ✓ Client-server files synchronized" -ForegroundColor Green
+Write-Host "  ✓ Client-server check completed" -ForegroundColor Green
 
 # ── 5. Start Backend Service ──
-Write-Host "[5/6] Starting FastAPI Backend on port 8000..." -ForegroundColor Yellow
+Write-Host "[5/6] Starting FastAPI Backend..." -ForegroundColor Yellow
+$pyvenvCfg = Join-Path $PROJECT_ROOT "venv\pyvenv.cfg"
+if ((Test-Path $pyvenvCfg) -and (Select-String -Path $pyvenvCfg -Pattern "SIH_Project|Offline_Workbench_Copy" -Quiet)) {
+    Write-Host "  ⚠ venv\pyvenv.cfg references a stale directory name; invoking venv\Scripts\python.exe directly. Rebuild venv when convenient." -ForegroundColor DarkYellow
+}
 $venvPython = Join-Path $PROJECT_ROOT "venv\Scripts\python.exe"
 if (-not (Test-Path $venvPython)) {
     $venvPython = "python"
 }
+$dotenvHost = $null
+$dotenvPort = $null
+$dotenvPath = Join-Path $PROJECT_ROOT ".env"
+if (Test-Path $dotenvPath) {
+    $hostLine = Get-Content $dotenvPath | Where-Object { $_ -match "^APP_HOST=" } | Select-Object -Last 1
+    if ($hostLine) { $dotenvHost = ($hostLine -split "=", 2)[1].Trim() }
+    $portLine = Get-Content $dotenvPath | Where-Object { $_ -match "^APP_PORT=" } | Select-Object -Last 1
+    if ($portLine) { $dotenvPort = ($portLine -split "=", 2)[1].Trim() }
+}
+$bindHost = if ($env:EUREKAX_HOST) { $env:EUREKAX_HOST } elseif ($env:APP_HOST) { $env:APP_HOST } elseif ($dotenvHost) { $dotenvHost } else { "127.0.0.1" }
+$bindPort = if ($env:EUREKAX_PORT) { $env:EUREKAX_PORT } elseif ($env:APP_PORT) { $env:APP_PORT } elseif ($dotenvPort) { $dotenvPort } else { "8000" }
+$healthHost = if ($bindHost -in @("0.0.0.0", "::")) { "127.0.0.1" } else { $bindHost }
+Write-Host "  Binding FastAPI backend to ${bindHost}:${bindPort} (override via EUREKAX_HOST / APP_HOST)..." -ForegroundColor Cyan
 
-# Start backend as background process with output logged
-$backendOutLog = Join-Path $PROJECT_ROOT "backend_out.log"
-$backendErrLog = Join-Path $PROJECT_ROOT "backend_err.log"
+# Start backend as background process with output logged under logs/
+$logDir = Join-Path $PROJECT_ROOT "logs"
+New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+$backendOutLog = Join-Path $logDir "backend_out.log"
+$backendErrLog = Join-Path $logDir "backend_err.log"
 Start-Process -FilePath $venvPython `
-    -ArgumentList "-m uvicorn app.main:app --host 0.0.0.0 --port 8000" `
+    -ArgumentList "-m uvicorn app.main:app --host $bindHost --port $bindPort" `
     -RedirectStandardOutput $backendOutLog `
     -RedirectStandardError $backendErrLog `
     -WindowStyle Hidden
@@ -160,7 +166,7 @@ $backendReady = $false
 for ($i = 0; $i -lt 15; $i++) {
     Start-Sleep -Seconds 1
     try {
-        $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/health" -TimeoutSec 2 -ErrorAction Stop
+        $health = Invoke-RestMethod -Uri "http://${healthHost}:${bindPort}/api/health" -TimeoutSec 2 -ErrorAction Stop
         if ($health.status -eq "healthy") {
             $backendReady = $true
             break
@@ -169,7 +175,7 @@ for ($i = 0; $i -lt 15; $i++) {
 }
 
 if ($backendReady) {
-    Write-Host "  ✓ FastAPI backend is healthy on http://localhost:8000" -ForegroundColor Green
+    Write-Host "  ✓ FastAPI backend is healthy on http://${healthHost}:${bindPort}" -ForegroundColor Green
 } else {
     Write-Host "  ⚠ Backend starting up, will continue launching frontend..." -ForegroundColor DarkYellow
 }
@@ -177,9 +183,10 @@ if ($backendReady) {
 # ── 6. Start Frontend Service ──
 Write-Host "[6/6] Starting Next.js Frontend on port 3000..." -ForegroundColor Yellow
 $frontendDir = Join-Path $PROJECT_ROOT "frontend"
+$frontendHost = if ($env:EUREKAX_FRONTEND_HOST) { $env:EUREKAX_FRONTEND_HOST } elseif ($bindHost -in @("127.0.0.1", "localhost", "::1")) { "127.0.0.1" } else { $bindHost }
 
 Start-Process -FilePath "powershell.exe" `
-    -ArgumentList "-NoExit -Command `"Set-Location '$frontendDir'; npm run dev`"" `
+    -ArgumentList "-NoExit -Command `"Set-Location '$frontendDir'; npm run dev -- -H $frontendHost`"" `
     -WindowStyle Minimized
 
 # Wait briefly for frontend port
