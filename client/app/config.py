@@ -4,8 +4,9 @@ Uses pydantic-settings to validate and provide typed access to all config values
 """
 
 import secrets
-from pydantic_settings import BaseSettings
 from functools import lru_cache
+from pydantic import Field
+from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
@@ -64,15 +65,20 @@ class Settings(BaseSettings):
     MONGODB_DEFAULT_DB: str = ""
 
     # JWT / Authentication
-    # IMPORTANT: Override this in .env with a strong random secret.
-    # Generate with: python -c "import secrets; print(secrets.token_urlsafe(64))"
-    JWT_SECRET_KEY: str = "eurekax-super-secret-change-me-in-production"
+    # IMPORTANT: Set a persistent random secret in .env for production/multi-restart sessions:
+    # python -c "import secrets; print(secrets.token_urlsafe(48))"
+    JWT_SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440  # 24 hours — survives between-day sessions
     JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 30
 
+    # Optional native MySQL governance & auto-ingest connection URIs (set in .env if used)
+    EUREKAX_MYSQL_URL: str = ""
+    EUREKAX_WATCHDOG_MYSQL_URL: str = ""
+    EUREKAX_MYSQL_USER_PASSWORD: str = ""
+
     # CORS — allowed frontend origins (comma-separated in .env)
-    CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+    CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000"
 
     # Database URL (for catalog/external queries, defaults to local SQLite)
     DATABASE_URL: str = "sqlite+aiosqlite:///data/eurekax.db"

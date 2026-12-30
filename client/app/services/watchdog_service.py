@@ -19,7 +19,7 @@ from app.db.database import async_session
 
 logger = logging.getLogger(__name__)
 
-MYSQL_URL = "mysql+pymysql://root:root@localhost:3307/mysql"
+MYSQL_URL = os.getenv("EUREKAX_WATCHDOG_MYSQL_URL", "").strip()
 DATA_DIR = Path("data")
 
 
@@ -67,7 +67,10 @@ class AutoIngestHandler(FileSystemEventHandler):
                 else:
                     df = pd.read_excel(path)
                 
-                # Push to MySQL
+                # Push to MySQL when configured
+                if not MYSQL_URL:
+                    logger.info("[Watchdog] EUREKAX_WATCHDOG_MYSQL_URL not configured; skipping MySQL ingest")
+                    return
                 engine = create_engine(MYSQL_URL)
                 df.to_sql(table_name, engine, if_exists="replace", index=False)
                 engine.dispose()

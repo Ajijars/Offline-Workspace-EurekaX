@@ -8,7 +8,7 @@ export const API_BASE = '/api';
 /** Direct backend URL for SSE streaming — bypasses Next.js proxy to avoid buffering. Auto-resolves hostname. */
 export const STREAM_BASE =
   process.env.NEXT_PUBLIC_STREAM_BASE ||
-  (typeof window !== 'undefined' && window.location.hostname && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1'
+  (typeof window !== 'undefined' && window.location.hostname
     ? `${window.location.protocol}//${window.location.hostname}:8000/api`
     : 'http://localhost:8000/api');
 
@@ -24,8 +24,8 @@ export const HEALTH_POLL_INTERVAL = 30_000;
 /** Max file size for uploads (MB) */
 export const MAX_FILE_SIZE_MB = 50;
 
-/** Accepted file types for RAG upload */
-export const RAG_FILE_TYPES = '.pdf,.docx,.doc,.pptx,.ppt,.txt,.csv';
+/** Accepted file types for RAG upload (matches backend SUPPORTED_EXTENSIONS) */
+export const RAG_FILE_TYPES = '.pdf,.docx,.pptx,.txt,.csv';
 
 /** Accepted file types for Agent upload */
 export const AGENT_FILE_TYPES = '.csv,.json,.xlsx,.xls,.png,.jpg,.jpeg,.txt,.pdf';

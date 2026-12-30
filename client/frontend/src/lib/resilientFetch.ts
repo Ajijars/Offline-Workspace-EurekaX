@@ -1,7 +1,7 @@
 /**
  * Connection resilience layer — wraps fetch with:
- *  - Auto-retry with exponential backoff
- *  - Request timeout (AbortSignal)
+ *  - Auto-retry with exponential backoff (only for idempotent requests or explicit Idempotency-Key)
+ *  - Request timeout (AbortSignal) while respecting caller-supplied AbortSignal
  *  - User-facing toast notifications on failure
  *  - Request ID header injection
  */
@@ -10,6 +10,7 @@ import { pushToast } from '@/hooks/useToast';
 
 const DEFAULT_TIMEOUT_MS = 600_000; // 10 minutes — matches backend Ollama read timeout for VRAM model loading
 const MAX_RETRIES = 3;
+const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
@@ -19,19 +20,27 @@ export async function resilientFetch(
   url: string,
   options: RequestInit & { retries?: number; timeoutMs?: number } = {}
 ): Promise<Response> {
-  const { retries = MAX_RETRIES, timeoutMs = DEFAULT_TIMEOUT_MS, ...fetchOpts } = options;
-  const requestId = Math.random().toString(36).slice(2, 10);
-
+  const { retries, timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...fetchOpts } = options;
+  const method = (fetchOpts.method || 'GET').toUpperCase();
   const headers = new Headers(fetchOpts.headers ?? {});
+  const requestId = headers.get('X-Request-ID') || Math.random().toString(36).slice(2, 10);
   headers.set('X-Request-ID', requestId);
-  if (!headers.has('Content-Type') && !(fetchOpts.body instanceof FormData)) {
-    // Don't set for FormData — browser sets multipart boundary automatically
-  }
+
+  const canRetry = IDEMPOTENT_METHODS.has(method) || headers.has('Idempotency-Key');
+  const maxRetries = retries !== undefined ? retries : canRetry ? MAX_RETRIES : 0;
 
   let lastError: Error = new Error('Unknown error');
 
-  for (let attempt = 0; attempt <= retries; attempt++) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort();
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
@@ -41,14 +50,15 @@ export async function resilientFetch(
         signal: controller.signal,
       });
       clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
 
       // Non-retryable: auth errors, 4xx client errors
       if (res.status === 401 || res.status === 403 || (res.status >= 400 && res.status < 500)) {
         return res;
       }
 
-      // 5xx server errors — retry
-      if (!res.ok && attempt < retries) {
+      // 5xx server errors — retry only if safe
+      if (!res.ok && attempt < maxRetries) {
         const wait = Math.min(500 * Math.pow(2, attempt), 8000);
         await sleep(wait);
         continue;
@@ -57,17 +67,23 @@ export async function resilientFetch(
       return res;
     } catch (err: unknown) {
       clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
       lastError = err instanceof Error ? err : new Error(String(err));
 
-      const isAbort = (err as Error)?.name === 'AbortError';
-      const isNetworkErr = err instanceof TypeError;
+      // Do not retry or toast on caller-initiated cancellation
+      if (callerSignal?.aborted) {
+        throw lastError;
+      }
 
-      if ((isAbort || isNetworkErr) && attempt < retries) {
+      const isAbort = lastError.name === 'AbortError';
+      const isNetworkErr = lastError instanceof TypeError;
+
+      if ((isAbort || isNetworkErr) && attempt < maxRetries) {
         const wait = Math.min(1000 * Math.pow(2, attempt), 10000);
         if (attempt > 0) {
           pushToast({
             type: 'warning',
-            title: `Reconnecting… (attempt ${attempt + 1}/${retries})`,
+            title: `Reconnecting… (attempt ${attempt + 1}/${maxRetries})`,
             message: 'Backend may be starting up',
             duration: wait,
           });

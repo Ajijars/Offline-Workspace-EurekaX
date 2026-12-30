@@ -7,6 +7,8 @@ Permission model:
 """
 
 import logging
+import os
+import re
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from typing import Optional
@@ -214,15 +216,22 @@ async def grant_permission(
 
     # ── Native MySQL Provisioning ──
     try:
-        if entry.get("data_source_id") == "sql" or "MySQL" in entry.get("description", ""):
+        mysql_url = os.getenv("EUREKAX_MYSQL_URL", "").strip()
+        if mysql_url and (entry.get("data_source_id") == "sql" or "MySQL" in entry.get("description", "")):
             from app.services.sql_service import sql_service
-            MYSQL_URL = "mysql+aiomysql://root:root@localhost:3307/mysql"
-            table = entry["table_name"]
-            uname = target_user.username
-            # Create user if not exists and grant access
-            await sql_service.execute(db, sql=f"CREATE USER IF NOT EXISTS '{uname}'@'%' IDENTIFIED BY 'password';", connection_string=MYSQL_URL)
-            await sql_service.execute(db, sql=f"GRANT SELECT ON mysql.{table} TO '{uname}'@'%';", connection_string=MYSQL_URL)
-            await sql_service.execute(db, sql="FLUSH PRIVILEGES;", connection_string=MYSQL_URL)
+            table = str(entry.get("table_name", ""))
+            uname = str(target_user.username or "")
+            mysql_pw = os.getenv("EUREKAX_MYSQL_USER_PASSWORD", "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_]+", table) or not re.fullmatch(r"[A-Za-z0-9_]+", uname):
+                raise ValueError("Unsafe SQL identifier for native MySQL provisioning")
+            if not mysql_pw:
+                logger.warning("EUREKAX_MYSQL_USER_PASSWORD not set; skipping native MySQL CREATE USER")
+            elif not re.fullmatch(r"[A-Za-z0-9_!@#$%^&*()\-+=.]+", mysql_pw):
+                raise ValueError("Unsupported characters in EUREKAX_MYSQL_USER_PASSWORD")
+            else:
+                await sql_service.execute(db, sql=f"CREATE USER IF NOT EXISTS '{uname}'@'%' IDENTIFIED BY '{mysql_pw}';", connection_string=mysql_url)
+            await sql_service.execute(db, sql=f"GRANT SELECT ON mysql.{table} TO '{uname}'@'%';", connection_string=mysql_url)
+            await sql_service.execute(db, sql="FLUSH PRIVILEGES;", connection_string=mysql_url)
             logger.info(f"Granted native MySQL SELECT on {table} to {uname}")
     except Exception as e:
         logger.error(f"Failed to grant native MySQL permission: {e}")
@@ -259,13 +268,15 @@ async def revoke_permission(
     # ── Native MySQL Revocation ──
     try:
         entry = await catalog_service.get_entry(db, int(perm.resource_id))
-        if entry and target_user and (entry.get("data_source_id") == "sql" or "MySQL" in entry.get("description", "")):
+        mysql_url = os.getenv("EUREKAX_MYSQL_URL", "").strip()
+        if mysql_url and entry and target_user and (entry.get("data_source_id") == "sql" or "MySQL" in entry.get("description", "")):
             from app.services.sql_service import sql_service
-            MYSQL_URL = "mysql+aiomysql://root:root@localhost:3307/mysql"
-            table = entry["table_name"]
-            uname = target_user.username
-            await sql_service.execute(db, sql=f"REVOKE SELECT ON mysql.{table} FROM '{uname}'@'%';", connection_string=MYSQL_URL)
-            await sql_service.execute(db, sql="FLUSH PRIVILEGES;", connection_string=MYSQL_URL)
+            table = str(entry.get("table_name", ""))
+            uname = str(target_user.username or "")
+            if not re.fullmatch(r"[A-Za-z0-9_]+", table) or not re.fullmatch(r"[A-Za-z0-9_]+", uname):
+                raise ValueError("Unsafe SQL identifier for native MySQL revocation")
+            await sql_service.execute(db, sql=f"REVOKE SELECT ON mysql.{table} FROM '{uname}'@'%';", connection_string=mysql_url)
+            await sql_service.execute(db, sql="FLUSH PRIVILEGES;", connection_string=mysql_url)
             logger.info(f"Revoked native MySQL SELECT on {table} from {uname}")
     except Exception as e:
         logger.error(f"Failed to revoke native MySQL permission: {e}")
