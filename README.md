@@ -1,149 +1,112 @@
-# EurekaX Local LLM Assistant
+# EurekaX – Local LLM Assistant
 
-Offline assistant with three layers: local chat, document RAG, and a LangGraph multi-agent workflow.
+**Fully offline AI & RAG workspace** combining local LLM inference (`Ollama`), document vector retrieval (`Qdrant` + `BGE` embeddings), a `LangGraph` multi-agent pipeline, RBAC governance, and a `Next.js` streaming web workspace.
 
-**Flow:** User → Next.js UI → FastAPI → Ollama (`qwen3:8b`) → Response
+- **Portfolio Case Study:** https://ajij-shaikh-portfolio.vercel.app/projects/eurekax-local-llm-assistant
+- **Author Portfolio:** [Ajij Shaikh (`Shaikh Ajij Rafik`)](https://ajij-shaikh-portfolio.vercel.app/)
+- **Project Status:** Completed (Local & LAN Offline Deployment Architecture)
 
 ---
 
-## Prerequisites
+## Problem Statement
 
-- Python 3.11+
-- Node.js 18+
+Organizations handling sensitive financial, technical, or internal operational documents often cannot send proprietary data to external cloud LLM APIs. At the same time, generic local chat wrappers lack multi-step reasoning, structured SQL/CSV/MongoDB inspection, OCR ingestion, audit logging, and role-based access control.
+
+EurekaX addresses this by running inference, embeddings, vector storage, governance, and sandboxed code execution entirely on local or LAN infrastructure.
+
+---
+
+## Key Features
+
+- **Direct Local LLM Chat:** Streaming and standard inference via `Ollama` (`qwen3:8b` default) over FastAPI SSE endpoints (`/api/chat`, `/api/chat/stream`).
+- **Document RAG Pipeline:** Upload PDF, DOCX, PPTX, TXT, CSV, or images (OCR via `PaddleOCR` / `Tesseract`), chunk text (`LangChain`), embed with `BAAI/bge-small-en-v1.5`, and index/query via `Qdrant` (`/api/rag/*`).
+- **LangGraph Multi-Agent Workflow:** Supervisor + planner routing across specialized `rag`, `data`, `file`, `code`, `vision`, and `general` agents (`/api/agent/*`).
+- **Security, Auth & Governance:** `bcrypt` password hashing (`passlib`), `HS256` JWT access/refresh tokens (`python-jose`), role-based permissions (`Admin` / `Employee`), audit logs, query sanitization, guardrails, anomaly detection, and `slowapi` rate limiting.
+- **Data Catalog & Auto-Ingestion:** Watchdog background ingestion for CSV/XLSX/JSON files into configured SQL/MongoDB sources and catalog entries.
+- **Standalone Client Mode (`client/`):** Pre-packaged LAN client scripts, TLS verification settings (`server_info.json`), and Next.js frontend configuration for multi-PC local networks.
+
+---
+
+## Architecture & Data Flow
+
+```text
+Next.js 16 / React 19 UI (Zustand State)
+        │  HTTP / SSE / WebSocket
+        ▼
+FastAPI Backend (`app/main.py`)
+  ├── Auth, Guardrails & Query Sanitizer (`app/auth`, `app/security`)
+  ├── RAG & Embeddings (`LangChain` + `sentence-transformers` -> `Qdrant`)
+  ├── Multi-Agent Graph (`LangGraph` -> `Ollama` LLM + Sandbox + `Data` / `File` / `Vision`)
+  └── Governance, SQL & Document Catalog (`SQLAlchemy` / `aiosqlite` / `pymongo`)
+```
+
+---
+
+## Verified Technology Stack
+
+- **Backend (`requirements.txt`):** `Python 3.11+`, `FastAPI 0.115.0`, `Uvicorn 0.30.6`, `Pydantic v2`, `LangGraph 0.2.53`, `LangChain 0.3.7`, `langchain-ollama 0.2.2`, `qdrant-client 1.12.1`, `sentence-transformers 3.3.1`, `FastEmbed 0.8.1`, `pandas 2.2.3`, `PyPDF2`, `python-docx`, `python-pptx`, `pytesseract`, `SQLAlchemy[asyncio] 2.0.25`, `aiosqlite`, `pymongo 4.8.0`, `databricks-sql-connector`, `passlib[bcrypt]`, `python-jose`, `slowapi`, `tenacity`
+- **Frontend (`frontend/package.json`):** `Next.js 16.3.4`, `React 19.2.8`, `TypeScript`, `Zustand 5.0.15`, `react-markdown`, `remark-gfm`, `lucide-react`
+- **Infrastructure:** `Ollama` (`http://localhost:11434`), `Qdrant` (`docker-compose.yml` or local `qdrant_data/` fallback)
+
+---
+
+## Installation & Configuration
+
+### 1. Prerequisites
+
+- Python `3.11+`
+- Node.js `18+`
 - [Ollama](https://ollama.com/download)
-- Docker (optional, for Qdrant and the code-agent sandbox)
+- Docker (optional for `Qdrant` container and code sandbox)
 
----
+### 2. Configure Environment Safely
 
-## Quick Start
-
-### 1. Ollama
+Copy `.env.example` to `.env` (never commit `.env` to Git):
 
 ```powershell
+Copy-Item .env.example .env
+```
+
+Generate a strong `JWT_SECRET_KEY` and set optional values (`OLLAMA_BASE_URL`, `EUREKAX_MYSQL_URL`, `EUREKAX_WATCHDOG_MYSQL_URL`, `DATABRICKS_*`, `MONGODB_URI`):
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+### 3. Install & Run
+
+```powershell
+# Ollama model
 ollama pull qwen3:8b
-ollama serve    
-```
+ollama serve
 
-Ollama listens on `http://localhost:11434`.
-
-### 2. Qdrant (RAG)
-
-```powershell
+# Optional Qdrant container
 docker compose up -d
-```
 
-If Docker is not running, the backend falls back to local file storage in `qdrant_data/`.
-
-### 3. Python API
-
-```powershell
+# Backend API (localhost default; use --host 0.0.0.0 only for intentional LAN access)
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-```
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
-#### TLS Configuration (Encrypted Connection)
-To enable HTTPS, generate local certificates using `mkcert`:
-```powershell
-mkcert -install
-mkcert localhost 127.0.0.1 ::1
-```
-Then start the server with SSL enabled:
-```powershell
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000 --ssl-keyfile localhost-key.pem --ssl-certfile localhost.pem
-```
-
-### 4. Next.js UI
-
-```powershell
+# Next.js UI (in frontend/)
 cd frontend
 npm install
 npm run dev
 ```
 
-Open **http://localhost:3000**. API calls are proxied to FastAPI on port 8000.
-
-Swagger: http://localhost:8000/docs
+Open **http://localhost:3000** (UI) and **http://localhost:8000/docs** (FastAPI OpenAPI docs).
 
 ---
 
-## Modes
+## Security Notes
 
-| Mode | What it does |
-|------|----------------|
-| **Chat** | Direct local LLM (Step 1) |
-| **RAG** | Upload PDF/DOCX/PPTX/TXT/CSV, retrieve from Qdrant, answer with context (Step 2) |
-| **Agent** | Supervisor routes to RAG, Data, File, Code, Vision, or General agents (Step 3) |
+- `.env` is excluded via `.gitignore` and must never be committed.
+- If `JWT_SECRET_KEY` is omitted from `.env`, `Settings` generates an ephemeral cryptographic random secret via `secrets.token_urlsafe(48)` instead of using a static default literal (configure a persistent `JWT_SECRET_KEY` in `.env` so sessions survive restarts).
+- Optional MySQL governance/watchdog database connections read from `EUREKAX_MYSQL_URL`, `EUREKAX_WATCHDOG_MYSQL_URL`, and `EUREKAX_MYSQL_USER_PASSWORD` environment variables rather than embedded credentials.
 
 ---
 
-## API
+## Screenshots
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/api/chat` | Full chat response |
-| POST | `/api/chat/stream` | SSE chat stream |
-| GET | `/api/health` | API + Ollama + Qdrant + LangGraph |
-| GET | `/api/models` | Local Ollama models |
-| POST | `/api/rag/upload` | Index a document |
-| POST | `/api/rag/query` | RAG answer |
-| POST | `/api/rag/query/stream` | RAG SSE stream |
-| GET | `/api/rag/documents` | List indexed docs |
-| DELETE | `/api/rag/documents/{doc_id}` | Delete a document |
-| GET | `/api/rag/stats` | Vector store stats |
-| POST | `/api/agent/upload` | Save a file for agents |
-| POST | `/api/agent/run` | Run the LangGraph workflow |
-| POST | `/api/agent/run/stream` | Stream agent steps + answer |
-| GET | `/api/agent/status` | Graph compiled + agent list |
-
----
-
-## Project structure
-
-```
-EurekaX_Project/
-├── app/
-│   ├── main.py
-│   ├── config.py
-│   ├── api/                 # FastAPI routes + Pydantic schemas
-│   ├── services/            # Ollama, RAG, Qdrant, embeddings, Databricks
-│   └── agents/              # LangGraph supervisor + specialized agents
-├── frontend/                # Next.js chat / RAG / agent UI
-├── docker-compose.yml       # Qdrant
-├── requirements.txt
-└── .env
-```
-
----
-
-## Configuration
-
-Copy values into `.env` (see `.env.example`).
-
-```env
-OLLAMA_BASE_URL=http://localhost:11434
-OLLAMA_MODEL=qwen3:8b
-QDRANT_HOST=localhost
-QDRANT_PORT=6333
-EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
-```
-
-Optional Databricks (Data Agent SQL / Delta Lake):
-
-```env
-DATABRICKS_HOST=https://adb-xxx.azuredatabricks.net
-DATABRICKS_TOKEN=
-DATABRICKS_HTTP_PATH=/sql/1.0/warehouses/...
-DATABRICKS_CATALOG=
-DATABRICKS_SCHEMA=
-```
-
-OCR: PaddleOCR if installed, otherwise Tesseract (`TESSERACT_CMD`). Code agent prefers Docker sandbox, then local subprocess.
-
----
-
-## Roadmap
-
-- [x] **Step 1** – Local LLM (FastAPI + Ollama)
-- [x] **Step 2** – RAG pipeline (LangChain, BGE, Qdrant)
-- [x] **Step 3** – LangGraph agents (RAG, Data, File, Code, Vision, General)
+> No screenshots are currently stored in this repository. View the interactive 3-stage architecture diagram and full project breakdown in the [EurekaX Portfolio Case Study](https://ajij-shaikh-portfolio.vercel.app/projects/eurekax-local-llm-assistant).

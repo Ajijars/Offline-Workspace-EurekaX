@@ -1,4 +1,6 @@
 # EurekaX — Local LLM Assistant
+
+> **Historical presentation overview (predates 2026-12-22 remediation):** Consult [`REMEDIATION_REPORT.md`](REMEDIATION_REPORT.md) and [`REMAINING_WORK.md`](REMAINING_WORK.md) for current verified capabilities and limitations.
 ## Complete Project Overview for Presentation
 
 ---
