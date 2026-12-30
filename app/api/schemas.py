@@ -4,7 +4,7 @@ Ensures type safety and auto-generates OpenAPI documentation.
 """
 
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import Literal, Optional
 from datetime import datetime
 
 
@@ -14,7 +14,7 @@ from datetime import datetime
 
 class Message(BaseModel):
     """A single message in a conversation."""
-    role: str = Field(..., description="Message role: 'user' or 'assistant'")
+    role: Literal["user", "assistant", "system"] = Field(..., description="Message role: 'user', 'assistant', or 'system'")
     content: str = Field(..., description="Message content text")
 
 
@@ -178,7 +178,7 @@ class RAGQueryRequest(BaseModel):
         le=2.0,
         description="Sampling temperature"
     )
-    conversation_history: list[dict] = Field(
+    conversation_history: list[Message] = Field(
         default_factory=list,
         description="List of past messages: [{'role': 'user', 'content': '...'}, ...]"
     )
@@ -221,6 +221,9 @@ class DocumentInfo(BaseModel):
     filename: str = Field(..., description="Original filename")
     file_type: str = Field(default="", description="File extension")
     chunk_count: int = Field(default=0, description="Number of indexed chunks")
+    owner_id: str = Field(default="", description="Owner user ID")
+    visibility: str = Field(default="private", description="ACL visibility: private, shared, or role")
+    allowed_roles: list[str] = Field(default_factory=list, description="Roles permitted to retrieve this doc")
 
 
 class DocumentListResponse(BaseModel):
@@ -264,7 +267,7 @@ class AgentRequest(BaseModel):
         default_factory=list,
         description="Paths to files uploaded for agent use"
     )
-    conversation_history: list[dict] = Field(
+    conversation_history: list[Message] = Field(
         default_factory=list,
         description="List of past messages: [{'role': 'user', 'content': '...'}, ...]"
     )

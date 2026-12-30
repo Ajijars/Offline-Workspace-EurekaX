@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 _RAG_ANSWER_PROMPT = """\
 You are a helpful assistant that answers questions based on retrieved document context.
+{security_rule}
 
 Retrieved context:
 {context}
@@ -46,8 +47,17 @@ async def rag_agent_node(state: AgentState) -> AgentState:
     chunk_count = 0
 
     try:
-        # 1. Search Qdrant
-        search_result = await search_documents(query, top_k=5)
+        # 1. Search Qdrant (backend-enforced user/role ACL)
+        meta = state.get("metadata") or {}
+        search_result = await search_documents(
+            query,
+            top_k=5,
+            user_id=meta.get("user_id"),
+            user_role=meta.get("user_role", "employee"),
+            tenant_id=meta.get("tenant_id", "default"),
+        )
+        if not search_result.get("success", True):
+            raise RuntimeError(search_result.get("error") or "Document search failed")
         chunks = search_result.get("results", [])
         chunk_count = search_result.get("count", 0)
 
@@ -59,25 +69,40 @@ async def rag_agent_node(state: AgentState) -> AgentState:
             step["result"] = f"No documents found for query. Returning fallback answer."
             step["action"] = "document_search (no results)"
         else:
-            # 2. Build context block
-            context_parts = []
-            for i, chunk in enumerate(chunks, 1):
-                filename = chunk.get("filename", "unknown")
-                score = round(chunk.get("score", 0), 3)
-                text = chunk.get("chunk_text", "")
-                context_parts.append(f"[Doc {i} – {filename} (score: {score})]:\n{text}")
-            context = "\n\n".join(context_parts)
+            # 2. Scan retrieved chunks for indirect prompt injection & spotlight context
+            from app.security.guardrails import guardrails
+            safe_chunks, flags = guardrails.sanitize_context_chunks(chunks)
+            if not safe_chunks:
+                answer = (
+                    "Retrieved document excerpts were blocked because they contained "
+                    "suspicious embedded instructions."
+                )
+                step["result"] = f"Blocked {len(flags)} high-risk chunk(s) due to indirect prompt injection."
+                step["action"] = "document_search (blocked by guardrails)"
+            else:
+                context_parts = []
+                for i, chunk in enumerate(safe_chunks, 1):
+                    filename = chunk.get("filename", "unknown")
+                    score = round(chunk.get("score", 0), 3)
+                    text = chunk.get("chunk_text", "")
+                    context_parts.append(f"[Doc {i} – {filename} (score: {score})]:\n{text}")
+                context, security_rule = guardrails.spotlight_context(context_parts)
 
-            # 3. Generate answer
-            prompt = _RAG_ANSWER_PROMPT.format(context=context, question=query)
-            result = await ollama_service.generate(prompt=prompt, temperature=0.3)
-            answer = result["response"]
+                # 3. Generate answer
+                prompt = _RAG_ANSWER_PROMPT.format(
+                    security_rule=security_rule,
+                    context=context,
+                    question=query,
+                )
+                result = await ollama_service.generate(prompt=prompt, temperature=0.3)
+                answer = result["response"]
 
-            step["result"] = (
-                f"Found {chunk_count} relevant chunks from documents. "
-                f"Sources: {list({c.get('filename') for c in chunks})}"
-            )
-            step["action"] = f"document_search ({chunk_count} chunks retrieved)"
+                flag_note = f" ({len(flags)} suspicious chunk(s) neutralized/quarantined)" if flags else ""
+                step["result"] = (
+                    f"Found {chunk_count} relevant chunks from documents{flag_note}. "
+                    f"Sources: {list({c.get('filename') for c in safe_chunks})}"
+                )
+                step["action"] = f"document_search ({chunk_count} chunks retrieved)"
 
     except Exception as e:
         logger.error(f"[RAG Agent] Error: {e}", exc_info=True)

@@ -8,8 +8,6 @@ Generates 384-dimensional embeddings entirely offline.
 import logging
 from typing import Optional
 
-import numpy as np
-
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)

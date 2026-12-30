@@ -1,15 +1,15 @@
 /**
- * useHealth — polls service health every 30 seconds.
+ * useHealth — polls public `/api/health` every 30 seconds.
  *
- * Checks API health, RAG stats (for Qdrant), and Agent status (for LangGraph).
- * Updates the Zustand store with current health statuses.
+ * Updates API, Ollama, Qdrant, and LangGraph health statuses from the
+ * single aggregated backend health endpoint without hitting authenticated routes.
  */
 
 'use client';
 
 import { useEffect, useCallback } from 'react';
 import { useAppStore } from '@/stores/appStore';
-import { getHealth, getRAGStats, getAgentStatus } from '@/lib/api';
+import { getHealth } from '@/lib/api';
 import { HEALTH_POLL_INTERVAL } from '@/lib/constants';
 
 export function useHealth() {
@@ -17,13 +17,12 @@ export function useHealth() {
   const health = useAppStore((s) => s.health);
 
   const checkHealth = useCallback(async () => {
-    // API + Ollama
     try {
       const data = await getHealth();
       const services = (data as unknown as { services?: Record<string, { status?: string }> }).services || {};
       const ollamaOk = data.ollama === 'healthy' || services.ollama?.status === 'healthy';
-      const qdrantOk = data.qdrant === 'healthy' || services.qdrant?.status === 'healthy' || !services.qdrant;
-      const graphOk = data.langgraph === 'healthy' || services.langgraph?.status === 'healthy' || !services.langgraph;
+      const qdrantOk = data.qdrant === 'healthy' || services.qdrant?.status === 'healthy';
+      const graphOk = data.langgraph === 'healthy' || services.langgraph?.status === 'healthy';
       setHealth({
         api: 'healthy',
         ollama: ollamaOk ? 'healthy' : 'unhealthy',
@@ -31,24 +30,12 @@ export function useHealth() {
         langgraph: graphOk ? 'healthy' : 'unhealthy',
       });
     } catch {
-      setHealth({ api: 'unhealthy', ollama: 'unhealthy' });
-    }
-
-    // Qdrant via RAG stats
-    try {
-      const stats = await getRAGStats();
-      const ok = stats.collection && (stats.collection as Record<string, unknown>).status !== 'error';
-      setHealth({ qdrant: ok ? 'healthy' : 'unhealthy' });
-    } catch {
-      setHealth({ qdrant: 'unhealthy' });
-    }
-
-    // LangGraph agent status
-    try {
-      const agent = await getAgentStatus();
-      setHealth({ langgraph: agent.graph_compiled ? 'healthy' : 'unhealthy' });
-    } catch {
-      setHealth({ langgraph: 'unhealthy' });
+      setHealth({
+        api: 'unhealthy',
+        ollama: 'unhealthy',
+        qdrant: 'unhealthy',
+        langgraph: 'unhealthy',
+      });
     }
   }, [setHealth]);
 

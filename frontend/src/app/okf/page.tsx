@@ -16,15 +16,16 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import {
-  ArrowLeft, Plus, Trash2, Download, Upload, Brain, Search,
-  Network, Tag, FileJson, Sparkles, ChevronRight, X, Eye,
-  Circle, ArrowRightLeft, Zap, BookOpen, Globe, Lock,
-  Package, Layers, GitBranch, BarChart3, Edit3,
+  ArrowLeft, Plus, Trash2, Download, Upload, Search,
+  Network, Tag, Sparkles, X,
+  Circle, ArrowRightLeft, Zap, Globe, Lock,
+  Package, GitBranch,
 } from 'lucide-react';
 import AmbientBackground from '@/components/layout/AmbientBackground';
 import Sidebar from '@/components/layout/Sidebar';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { authFetch } from '@/lib/auth';
+import { pushToast } from '@/hooks/useToast';
 
 // ── Types ──
 
@@ -99,6 +100,24 @@ const NODE_ICONS: Record<string, string> = {
   metric: '📊',
 };
 
+function safeHttpUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+interface OKFStats {
+  total_packages?: number;
+  total_nodes?: number;
+  total_edges?: number;
+}
+
 // ══════════════════════════════════════════════
 // Main Component
 // ══════════════════════════════════════════════
@@ -121,7 +140,7 @@ export default function OKFPage() {
   const [showAISuggestions, setShowAISuggestions] = useState(false);
   const [aiSuggestions, setAiSuggestions] = useState<AISuggestion | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
-  const [stats, setStats] = useState<Record<string, unknown> | null>(null);
+  const [stats, setStats] = useState<OKFStats | null>(null);
 
   // Forms
   const [newPkg, setNewPkg] = useState({ name: '', description: '', author: '', license: 'CC-BY-4.0', tags: '' });
@@ -130,6 +149,8 @@ export default function OKFPage() {
 
   // Canvas
   const canvasRef = useRef<HTMLDivElement>(null);
+  const dragMovedRef = useRef(false);
+  const dragStartRef = useRef({ x: 0, y: 0 });
   const [dragNode, setDragNode] = useState<string | null>(null);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
   const [canvasOffset, setCanvasOffset] = useState({ x: 0, y: 0 });
@@ -137,24 +158,43 @@ export default function OKFPage() {
   const [panStart, setPanStart] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
 
+  const openPanel = (panel: 'none' | 'createNode' | 'createEdge' | 'ai' | 'detail', detail: OKFNode | null = null) => {
+    setShowCreateNode(panel === 'createNode');
+    setShowCreateEdge(panel === 'createEdge');
+    setShowAISuggestions(panel === 'ai');
+    setShowNodeDetail(panel === 'detail' ? detail : null);
+  };
+
   // ── Data Loading ──
 
   const loadPackages = useCallback(async () => {
     try {
       const res = await authFetch(`/api/okf/packages?search=${encodeURIComponent(search)}`);
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to load packages' });
+        return;
+      }
       const data = await res.json();
       setPackages(Array.isArray(data) ? data : []);
-    } catch { }
+    } catch {
+      pushToast({ type: 'error', title: 'Network error loading packages' });
+    }
   }, [search]);
 
   const loadPackageDetail = useCallback(async (pkgId: string) => {
     try {
       setLoading(true);
-      const res = await authFetch(`/api/okf/packages/${pkgId}`);
+      const res = await authFetch(`/api/okf/packages/${encodeURIComponent(pkgId)}`);
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to load package details' });
+        return;
+      }
       const data = await res.json();
-      setNodes(data.nodes || []);
-      setEdges(data.edges || []);
-    } catch { } finally {
+      setNodes(Array.isArray(data.nodes) ? data.nodes : []);
+      setEdges(Array.isArray(data.edges) ? data.edges : []);
+    } catch {
+      pushToast({ type: 'error', title: 'Network error loading package details' });
+    } finally {
       setLoading(false);
     }
   }, []);
@@ -162,49 +202,80 @@ export default function OKFPage() {
   const loadStats = useCallback(async () => {
     try {
       const res = await authFetch('/api/okf/stats');
+      if (!res.ok) return;
       setStats(await res.json());
-    } catch { }
+    } catch {
+      pushToast({ type: 'error', title: 'Failed to load OKF statistics' });
+    }
   }, []);
 
-  useEffect(() => { loadPackages(); loadStats(); }, [loadPackages, loadStats]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadPackages();
+      void loadStats();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadPackages, loadStats]);
 
   useEffect(() => {
-    if (selectedPkg) {
-      loadPackageDetail(selectedPkg.id);
-    }
+    if (!selectedPkg) return;
+    const pkgId = selectedPkg.id;
+    const timer = window.setTimeout(() => { void loadPackageDetail(pkgId); }, 0);
+    return () => window.clearTimeout(timer);
   }, [selectedPkg, loadPackageDetail]);
 
   // ── Package CRUD ──
 
   const createPackage = async () => {
     try {
-      await authFetch('/api/okf/packages', {
+      const res = await authFetch('/api/okf/packages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...newPkg, tags: newPkg.tags.split(',').map(t => t.trim()).filter(Boolean) }),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        pushToast({ type: 'error', title: err.detail || 'Failed to create package' });
+        return;
+      }
       setShowCreatePkg(false);
       setNewPkg({ name: '', description: '', author: '', license: 'CC-BY-4.0', tags: '' });
+      pushToast({ type: 'success', title: 'Package created' });
       loadPackages();
-    } catch { }
+      loadStats();
+    } catch {
+      pushToast({ type: 'error', title: 'Network error creating package' });
+    }
   };
 
   const deletePackage = async (pkgId: string) => {
     if (!confirm('Delete this package and all its nodes/edges?')) return;
     try {
-      await authFetch(`/api/okf/packages/${pkgId}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/okf/packages/${encodeURIComponent(pkgId)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to delete package' });
+        return;
+      }
       if (selectedPkg?.id === pkgId) {
         setSelectedPkg(null);
         setView('packages');
       }
+      pushToast({ type: 'success', title: 'Package deleted' });
       loadPackages();
-    } catch { }
+      loadStats();
+    } catch {
+      pushToast({ type: 'error', title: 'Network error deleting package' });
+    }
   };
 
   // ── Node CRUD ──
 
   const createNode = async () => {
     if (!selectedPkg) return;
+    if (newNode.source_url.trim() && !safeHttpUrl(newNode.source_url)) {
+      pushToast({ type: 'error', title: 'Source URL must use http:// or https://' });
+      return;
+    }
     try {
       // Auto-position new nodes in a circle
       const angle = (nodes.length * (2 * Math.PI / Math.max(nodes.length + 1, 6)));
@@ -212,24 +283,42 @@ export default function OKFPage() {
       const position_x = 400 + radius * Math.cos(angle);
       const position_y = 300 + radius * Math.sin(angle);
 
-      await authFetch(`/api/okf/packages/${selectedPkg.id}/nodes`, {
+      const res = await authFetch(`/api/okf/packages/${encodeURIComponent(selectedPkg.id)}/nodes`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...newNode, position_x, position_y }),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        pushToast({ type: 'error', title: err.detail || 'Failed to add node' });
+        return;
+      }
       setShowCreateNode(false);
       setNewNode({ node_type: 'entity', label: '', description: '', content: '', source_url: '', confidence: 1.0 });
+      pushToast({ type: 'success', title: 'Node added' });
       loadPackageDetail(selectedPkg.id);
-    } catch { }
+      loadStats();
+    } catch {
+      pushToast({ type: 'error', title: 'Network error adding node' });
+    }
   };
 
   const deleteNode = async (nodeId: string) => {
     if (!selectedPkg) return;
+    if (!confirm('Delete this node and its connected edges?')) return;
     try {
-      await authFetch(`/api/okf/nodes/${nodeId}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/okf/nodes/${encodeURIComponent(nodeId)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to delete node' });
+        return;
+      }
       setShowNodeDetail(null);
+      pushToast({ type: 'success', title: 'Node deleted' });
       loadPackageDetail(selectedPkg.id);
-    } catch { }
+      loadStats();
+    } catch {
+      pushToast({ type: 'error', title: 'Network error deleting node' });
+    }
   };
 
   // ── Edge CRUD ──
@@ -237,23 +326,40 @@ export default function OKFPage() {
   const createEdge = async () => {
     if (!selectedPkg) return;
     try {
-      await authFetch(`/api/okf/packages/${selectedPkg.id}/edges`, {
+      const res = await authFetch(`/api/okf/packages/${encodeURIComponent(selectedPkg.id)}/edges`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newEdge),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        pushToast({ type: 'error', title: err.detail || 'Failed to create relationship' });
+        return;
+      }
       setShowCreateEdge(false);
       setNewEdge({ source_node_id: '', target_node_id: '', relationship_type: 'relates_to', label: '' });
+      pushToast({ type: 'success', title: 'Relationship created' });
       loadPackageDetail(selectedPkg.id);
-    } catch { }
+      loadStats();
+    } catch {
+      pushToast({ type: 'error', title: 'Network error creating relationship' });
+    }
   };
 
   const deleteEdge = async (edgeId: string) => {
     if (!selectedPkg) return;
     try {
-      await authFetch(`/api/okf/edges/${edgeId}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/okf/edges/${encodeURIComponent(edgeId)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to delete relationship' });
+        return;
+      }
+      pushToast({ type: 'success', title: 'Relationship deleted' });
       loadPackageDetail(selectedPkg.id);
-    } catch { }
+      loadStats();
+    } catch {
+      pushToast({ type: 'error', title: 'Network error deleting relationship' });
+    }
   };
 
   // ── Export / Import ──
@@ -261,25 +367,40 @@ export default function OKFPage() {
   const exportPackage = async () => {
     if (!selectedPkg) return;
     try {
-      const res = await authFetch(`/api/okf/packages/${selectedPkg.id}/export`);
+      const res = await authFetch(`/api/okf/packages/${encodeURIComponent(selectedPkg.id)}/export`);
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Export failed' });
+        return;
+      }
       const data = await res.json();
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `okf_${selectedPkg.name.replace(/\s+/g, '_').toLowerCase()}.json`;
+      a.download = `okf_${selectedPkg.name.replace(/[^a-zA-Z0-9_-]+/g, '_').toLowerCase()}.json`;
       a.click();
-      URL.revokeObjectURL(url);
-    } catch { }
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      pushToast({ type: 'error', title: 'Network error exporting package' });
+    }
   };
 
   const importPackage = async (file: File) => {
     const formData = new FormData();
     formData.append('file', file);
     try {
-      await authFetch('/api/okf/import', { method: 'POST', body: formData });
+      const res = await authFetch('/api/okf/import', { method: 'POST', body: formData });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        pushToast({ type: 'error', title: err.detail || 'Import failed' });
+        return;
+      }
+      pushToast({ type: 'success', title: 'Package imported' });
       loadPackages();
-    } catch { }
+      loadStats();
+    } catch {
+      pushToast({ type: 'error', title: 'Network error importing package' });
+    }
   };
 
   // ── AI Enrichment ──
@@ -287,11 +408,20 @@ export default function OKFPage() {
   const enrichWithAI = async () => {
     if (!selectedPkg) return;
     setAiLoading(true);
-    setShowAISuggestions(true);
+    openPanel('ai');
     try {
-      const res = await authFetch(`/api/okf/packages/${selectedPkg.id}/enrich`, { method: 'POST' });
+      const res = await authFetch(`/api/okf/packages/${encodeURIComponent(selectedPkg.id)}/enrich`, { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        pushToast({ type: 'error', title: err.detail || 'AI enrichment failed' });
+        setAiSuggestions(null);
+        return;
+      }
       setAiSuggestions(await res.json());
-    } catch { } finally {
+    } catch {
+      pushToast({ type: 'error', title: 'Network error during AI enrichment' });
+      setAiSuggestions(null);
+    } finally {
       setAiLoading(false);
     }
   };
@@ -300,16 +430,57 @@ export default function OKFPage() {
     if (!selectedPkg) return;
     const angle = (nodes.length * (2 * Math.PI / Math.max(nodes.length + 1, 6)));
     const radius = 250;
-    await authFetch(`/api/okf/packages/${selectedPkg.id}/nodes`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...node,
-        position_x: 400 + radius * Math.cos(angle),
-        position_y: 300 + radius * Math.sin(angle),
-      }),
-    });
-    loadPackageDetail(selectedPkg.id);
+    try {
+      const res = await authFetch(`/api/okf/packages/${encodeURIComponent(selectedPkg.id)}/nodes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...node,
+          position_x: 400 + radius * Math.cos(angle),
+          position_y: 300 + radius * Math.sin(angle),
+        }),
+      });
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to apply suggested node' });
+        return;
+      }
+      pushToast({ type: 'success', title: `Added node "${node.label}"` });
+      loadPackageDetail(selectedPkg.id);
+      loadStats();
+    } catch {
+      pushToast({ type: 'error', title: 'Network error applying suggestion' });
+    }
+  };
+
+  const applyEdgeSuggestion = async (edge: AISuggestion['suggested_edges'][0]) => {
+    if (!selectedPkg) return;
+    const src = nodes.find(n => n.label.toLowerCase() === edge.source_label.toLowerCase());
+    const tgt = nodes.find(n => n.label.toLowerCase() === edge.target_label.toLowerCase());
+    if (!src || !tgt) {
+      pushToast({ type: 'error', title: 'Add both referenced nodes before adding this relationship' });
+      return;
+    }
+    try {
+      const res = await authFetch(`/api/okf/packages/${encodeURIComponent(selectedPkg.id)}/edges`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source_node_id: src.id,
+          target_node_id: tgt.id,
+          relationship_type: edge.relationship_type || 'relates_to',
+          label: edge.label || '',
+        }),
+      });
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to add suggested relationship' });
+        return;
+      }
+      pushToast({ type: 'success', title: `Added edge "${edge.source_label} → ${edge.target_label}"` });
+      loadPackageDetail(selectedPkg.id);
+      loadStats();
+    } catch {
+      pushToast({ type: 'error', title: 'Network error adding suggested relationship' });
+    }
   };
 
   // ── Canvas Interactions ──
@@ -318,6 +489,8 @@ export default function OKFPage() {
     e.stopPropagation();
     const node = nodes.find(n => n.id === nodeId);
     if (!node) return;
+    dragMovedRef.current = false;
+    dragStartRef.current = { x: e.clientX, y: e.clientY };
     setDragNode(nodeId);
     setDragOffset({
       x: e.clientX - (node.position_x + canvasOffset.x) * zoom,
@@ -334,8 +507,9 @@ export default function OKFPage() {
 
   const handleMouseMove = useCallback((e: MouseEvent) => {
     if (dragNode) {
-      const node = nodes.find(n => n.id === dragNode);
-      if (!node) return;
+      const dx = Math.abs(e.clientX - dragStartRef.current.x);
+      const dy = Math.abs(e.clientY - dragStartRef.current.y);
+      if (dx > 4 || dy > 4) dragMovedRef.current = true;
       const newX = (e.clientX - dragOffset.x) / zoom - canvasOffset.x;
       const newY = (e.clientY - dragOffset.y) / zoom - canvasOffset.y;
       setNodes(prev => prev.map(n => n.id === dragNode ? { ...n, position_x: newX, position_y: newY } : n));
@@ -345,18 +519,24 @@ export default function OKFPage() {
         y: e.clientY - panStart.y,
       });
     }
-  }, [dragNode, dragOffset, canvasOffset, zoom, isPanning, panStart, nodes]);
+  }, [dragNode, dragOffset, canvasOffset, zoom, isPanning, panStart]);
 
   const handleMouseUp = useCallback(async () => {
-    if (dragNode) {
-      // Persist position
+    if (dragNode && dragMovedRef.current) {
       const node = nodes.find(n => n.id === dragNode);
       if (node) {
-        await authFetch(`/api/okf/nodes/${dragNode}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ position_x: node.position_x, position_y: node.position_y }),
-        }).catch(() => { });
+        try {
+          const res = await authFetch(`/api/okf/nodes/${encodeURIComponent(dragNode)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ position_x: node.position_x, position_y: node.position_y }),
+          });
+          if (!res.ok) {
+            pushToast({ type: 'error', title: 'Could not persist node position' });
+          }
+        } catch {
+          pushToast({ type: 'error', title: 'Network error saving node position' });
+        }
       }
     }
     setDragNode(null);
@@ -373,15 +553,16 @@ export default function OKFPage() {
   }, [handleMouseMove, handleMouseUp]);
 
   useEffect(() => {
+    if (view !== 'graph' || !selectedPkg) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
-      setZoom(prev => Math.min(2, Math.max(0.3, prev - e.deltaY * 0.001)));
+      setZoom(prev => Math.min(3, Math.max(0.25, prev - e.deltaY * 0.001)));
     };
     canvas.addEventListener('wheel', handleWheel, { passive: false });
     return () => canvas.removeEventListener('wheel', handleWheel);
-  }, []);
+  }, [view, selectedPkg]);
 
   // ── Helpers ──
 
@@ -443,17 +624,17 @@ export default function OKFPage() {
                   <div className="okf-stats-bar">
                     <div className="okf-stat">
                       <Package size={14} />
-                      <span>{(stats as any).total_packages || 0}</span>
+                      <span>{stats.total_packages || 0}</span>
                       <label>Packages</label>
                     </div>
                     <div className="okf-stat">
                       <Circle size={14} />
-                      <span>{(stats as any).total_nodes || 0}</span>
+                      <span>{stats.total_nodes || 0}</span>
                       <label>Nodes</label>
                     </div>
                     <div className="okf-stat">
                       <ArrowRightLeft size={14} />
-                      <span>{(stats as any).total_edges || 0}</span>
+                      <span>{stats.total_edges || 0}</span>
                       <label>Edges</label>
                     </div>
                   </div>
@@ -474,7 +655,11 @@ export default function OKFPage() {
                   <label className="okf-action-btn okf-action-import">
                     <Upload size={14} /> Import
                     <input type="file" accept=".json" style={{ display: 'none' }}
-                      onChange={e => { if (e.target.files?.[0]) importPackage(e.target.files[0]); }} />
+                      onChange={e => {
+                        const f = e.target.files?.[0];
+                        if (f) importPackage(f);
+                        e.currentTarget.value = '';
+                      }} />
                   </label>
                 </div>
 
@@ -572,15 +757,18 @@ export default function OKFPage() {
                     <span>{edges.length} edges</span>
                   </div>
                   <div className="okf-pkg-info-right">
-                    <button className="okf-action-btn okf-action-create" onClick={() => setShowCreateNode(true)}>
+                    <button className="okf-action-btn okf-action-create" onClick={() => openPanel('createNode')}>
                       <Plus size={13} /> Node
                     </button>
-                    <button className="okf-action-btn" onClick={() => setShowCreateEdge(true)}
+                    <button className="okf-action-btn" onClick={() => openPanel('createEdge')}
                       disabled={nodes.length < 2}>
                       <GitBranch size={13} /> Edge
                     </button>
                   </div>
                 </div>
+                {loading && (
+                  <p style={{ color: 'var(--text-3)', fontSize: '0.82rem', padding: '4px 0' }}>Loading graph...</p>
+                )}
 
                 <div className="okf-graph-container">
                   {/* Canvas */}
@@ -645,7 +833,10 @@ export default function OKFPage() {
                             '--node-color': NODE_COLORS[node.node_type] || '#6366f1',
                           } as React.CSSProperties}
                           onMouseDown={e => handleNodeMouseDown(e, node.id)}
-                          onClick={e => { e.stopPropagation(); setShowNodeDetail(node); }}
+                          onClick={e => {
+                            e.stopPropagation();
+                            if (!dragMovedRef.current) openPanel('detail', node);
+                          }}
                         >
                           <div className="okf-node-icon">{NODE_ICONS[node.node_type] || '🔷'}</div>
                           <div className="okf-node-label">{node.label}</div>
@@ -668,9 +859,9 @@ export default function OKFPage() {
 
                     {/* Zoom controls */}
                     <div className="okf-zoom-controls">
-                      <button onClick={() => setZoom(z => Math.min(2, z + 0.2))}>+</button>
+                      <button onClick={() => setZoom(z => Math.min(3, z + 0.2))}>+</button>
                       <span>{Math.round(zoom * 100)}%</span>
-                      <button onClick={() => setZoom(z => Math.max(0.3, z - 0.2))}>−</button>
+                      <button onClick={() => setZoom(z => Math.max(0.25, z - 0.2))}>−</button>
                       <button onClick={() => { setZoom(1); setCanvasOffset({ x: 0, y: 0 }); }} title="Reset view">⟲</button>
                     </div>
 
@@ -720,14 +911,23 @@ export default function OKFPage() {
                               <pre className="okf-content-pre">{showNodeDetail.content}</pre>
                             </div>
                           )}
-                          {showNodeDetail.source_url && (
-                            <div className="okf-detail-row">
-                              <label>Source</label>
-                              <a href={showNodeDetail.source_url} target="_blank" rel="noreferrer" className="okf-source-link">
-                                <Globe size={12} /> {showNodeDetail.source_url}
-                              </a>
-                            </div>
-                          )}
+                          {showNodeDetail.source_url && (() => {
+                            const href = safeHttpUrl(showNodeDetail.source_url);
+                            return (
+                              <div className="okf-detail-row">
+                                <label>Source</label>
+                                {href ? (
+                                  <a href={href} target="_blank" rel="noopener noreferrer" className="okf-source-link">
+                                    <Globe size={12} /> {showNodeDetail.source_url}
+                                  </a>
+                                ) : (
+                                  <span style={{ color: 'var(--text-3)', fontSize: '0.82rem' }} title="Blocked unsafe URL scheme">
+                                    {showNodeDetail.source_url}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })()}
                           {Object.keys(showNodeDetail.properties).length > 0 && (
                             <div className="okf-detail-block">
                               <label>Properties</label>
@@ -738,11 +938,11 @@ export default function OKFPage() {
                           <div className="okf-detail-block">
                             <label>Connections</label>
                             {edges.filter(e => e.source_node_id === showNodeDetail.id || e.target_node_id === showNodeDetail.id).map(e => {
-                              const other = getNodeById(e.source_node_id === showNodeDetail.id ? e.target_node_id : e.source_node_id);
-                              const direction = e.source_node_id === showNodeDetail.id ? '→' : '←';
+                              const isOut = e.source_node_id === showNodeDetail.id;
+                              const other = getNodeById(isOut ? e.target_node_id : e.source_node_id);
                               return (
                                 <div key={e.id} className="okf-connection-item">
-                                  <span>{direction} {e.relationship_type} → {other?.label || '?'}</span>
+                                  <span>{isOut ? `→ ${e.relationship_type} → ${other?.label || '?'}` : `← ${e.relationship_type} ← ${other?.label || '?'}`}</span>
                                   <button className="icon-btn icon-btn-sm" onClick={() => deleteEdge(e.id)}>
                                     <Trash2 size={11} />
                                   </button>
@@ -875,6 +1075,9 @@ export default function OKFPage() {
                                   {aiSuggestions.suggested_edges.map((s, i) => (
                                     <div key={i} className="okf-suggestion-card">
                                       <span>{s.source_label} → {s.relationship_type} → {s.target_label}</span>
+                                      <button className="okf-action-btn okf-action-apply" onClick={() => applyEdgeSuggestion(s)}>
+                                        <Plus size={12} /> Add
+                                      </button>
                                     </div>
                                   ))}
                                 </>

@@ -4,7 +4,7 @@
  * SQL Editor Page — execute queries with syntax-highlighted editor, results table, history.
  */
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { ArrowLeft, Play, Clock, Save, Download, Table2, AlertCircle, Bookmark, Database, Sparkles, GitBranch } from 'lucide-react';
@@ -12,6 +12,8 @@ import AmbientBackground from '@/components/layout/AmbientBackground';
 import Sidebar from '@/components/layout/Sidebar';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { authFetch } from '@/lib/auth';
+import { downloadCsv } from '@/lib/csv';
+import { pushToast } from '@/hooks/useToast';
 import { STREAM_BASE } from '@/lib/constants';
 import { useAppStore } from '@/stores/appStore';
 
@@ -44,37 +46,27 @@ export default function SQLEditorPage() {
   const currentModel = useAppStore((s) => s.currentModel);
 
   // Schema Explorer State
-  const [sources, setSources] = useState<any[]>([{ id: 'local', name: 'Local SQLite (Default)' }]);
+  const [sources, setSources] = useState<Array<{ id: string; name: string; source_type?: string }>>([{ id: 'local', name: 'Local SQLite (Default)' }]);
   const [selectedSource, setSelectedSource] = useState<string>('local');
-  const [schema, setSchema] = useState<any[]>([]);
+  const [schema, setSchema] = useState<Array<{ table_name: string; columns: Array<{ name: string; type: string }> }>>([]);
   const [loadingSchema, setLoadingSchema] = useState(false);
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
 
-  useEffect(() => {
-    loadHistory();
-    loadSaved();
-    loadSources();
-  }, []);
-
-  useEffect(() => {
-    loadSchema(selectedSource);
-  }, [selectedSource]);
-
-  const loadSources = async () => {
+  const loadSources = useCallback(async () => {
     try {
       const res = await authFetch('/api/governance/sources');
-      const data = await res.json();
+      const data: unknown = await res.json();
       if (res.ok && Array.isArray(data)) {
-        // Filter out non-SQL sources for the SQL editor if needed, but we'll show them all
-        const sqlSources = data.filter((s: any) => s.source_type === 'sql' || s.source_type === 'csv');
+        const rows = data as Array<{ id: string; name: string; source_type: string }>;
+        const sqlSources = rows.filter((s) => s.source_type === 'sql' || s.source_type === 'csv');
         setSources([{ id: 'local', name: 'Local SQLite (Default)' }, ...sqlSources]);
       }
     } catch (e) {
       console.error(e);
     }
-  };
+  }, []);
 
-  const loadSchema = async (sourceId: string) => {
+  const loadSchema = useCallback(async (sourceId: string) => {
     setLoadingSchema(true);
     setSchema([]);
     try {
@@ -87,7 +79,55 @@ export default function SQLEditorPage() {
       console.error(e);
     }
     setLoadingSchema(false);
-  };
+  }, []);
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/query/history');
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        setHistory(data);
+      } else if (data && Array.isArray(data.history)) {
+        setHistory(data.history);
+      } else {
+        setHistory([]);
+      }
+    } catch {
+      setHistory([]);
+    }
+  }, []);
+
+  const loadSaved = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/query/saved');
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        setSaved(data);
+      } else if (data && Array.isArray(data.saved)) {
+        setSaved(data.saved);
+      } else {
+        setSaved([]);
+      }
+    } catch {
+      setSaved([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadHistory();
+      void loadSaved();
+      void loadSources();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadHistory, loadSaved, loadSources]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadSchema(selectedSource);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [selectedSource, loadSchema]);
 
   const toggleTable = (tableName: string) => {
     setExpandedTables(prev => ({ ...prev, [tableName]: !prev[tableName] }));
@@ -110,7 +150,7 @@ export default function SQLEditorPage() {
         setResult(data);
       }
       loadHistory();
-    } catch (err) {
+    } catch {
       setResult({ success: false, columns: [], rows: [], error: 'Network error' });
     }
     setRunning(false);
@@ -144,9 +184,9 @@ export default function SQLEditorPage() {
         const contentType = res.headers.get('content-type');
         if (contentType && contentType.includes('application/json')) {
           const data = await res.json();
-          alert(`API Error: ${data.detail || 'Failed to generate SQL'}`);
+          pushToast({ type: 'error', title: 'SQL generation failed', message: data.detail || 'Failed to generate SQL' });
         } else {
-          alert(`Error (${res.status}): The local AI model took too long to respond. Please wait a moment and try again.`);
+          pushToast({ type: 'error', title: `Error (${res.status})`, message: 'The local AI model took too long to respond. Please wait a moment and try again.' });
         }
         setGeneratingSql(false);
         return;
@@ -156,55 +196,37 @@ export default function SQLEditorPage() {
       if (data.sql) {
         setSql(data.sql);
       } else {
-        alert('Received empty response from the AI model.');
+        pushToast({ type: 'warning', title: 'Empty response', message: 'Received empty response from the AI model.' });
       }
     } catch (err) {
-      alert(`Local server connection failed. Please ensure the local backend server is running on port 8000. (Note: No internet connection is needed — EurekaX operates 100% locally). Details: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      pushToast({
+        type: 'error',
+        title: 'Local server connection failed',
+        message: `Ensure the local backend is running on port 8000 (100% local). ${err instanceof Error ? err.message : 'Unknown error'}`,
+      });
     }
     setGeneratingSql(false);
   };
 
-  const loadHistory = async () => {
-    try {
-      const res = await authFetch('/api/query/history');
-      const data = await res.json();
-      if (Array.isArray(data)) {
-        setHistory(data);
-      } else if (data && Array.isArray(data.history)) {
-        setHistory(data.history);
-      } else {
-        setHistory([]);
-      }
-    } catch {
-      setHistory([]);
-    }
-  };
-
-  const loadSaved = async () => {
-    try {
-      const res = await authFetch('/api/query/saved');
-      const data = await res.json();
-      if (Array.isArray(data)) {
-        setSaved(data);
-      } else if (data && Array.isArray(data.saved)) {
-        setSaved(data.saved);
-      } else {
-        setSaved([]);
-      }
-    } catch {
-      setSaved([]);
-    }
-  };
-
   const saveQuery = async () => {
     if (!saveName.trim()) return;
-    await authFetch('/api/query/save', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: saveName, query_text: sql }),
-    });
-    setSaveName('');
-    loadSaved();
+    try {
+      const res = await authFetch('/api/query/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: saveName, query_text: sql }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        pushToast({ type: 'error', title: 'Save failed', message: err.detail });
+        return;
+      }
+      setSaveName('');
+      pushToast({ type: 'success', title: 'Query saved' });
+      loadSaved();
+    } catch {
+      pushToast({ type: 'error', title: 'Network error', message: 'Could not save query' });
+    }
   };
 
   const createPipelineFromQuery = async () => {
@@ -223,19 +245,20 @@ export default function SQLEditorPage() {
       if (res.ok) {
         router.push('/pipelines');
       } else {
-        alert('Failed to create pipeline.');
+        pushToast({ type: 'error', title: 'Failed to create pipeline' });
       }
     } catch (e) {
-      alert(`Network error: ${e instanceof Error ? e.message : 'Unknown error'}`);
+      pushToast({ type: 'error', title: 'Network error', message: e instanceof Error ? e.message : 'Unknown error' });
     }
   };
 
   const exportCSV = () => {
     if (!result?.columns.length) return;
-    const header = result.columns.join(',') + '\n';
-    const rows = result.rows.map(r => result.columns.map(c => `"${r[c] ?? ''}"`).join(',')).join('\n');
-    const blob = new Blob([header + rows], { type: 'text/csv' });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'query_results.csv'; a.click();
+    downloadCsv(
+      'query_results.csv',
+      result.columns,
+      result.rows.map(r => result.columns.map(c => r[c])),
+    );
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -297,7 +320,7 @@ export default function SQLEditorPage() {
                         </div>
                         {expandedTables[table.table_name] && (
                           <div style={{ paddingLeft: '20px', display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' }}>
-                            {table.columns.map((col: any) => (
+                            {table.columns.map((col) => (
                               <div key={col.name} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem' }}>
                                 <span style={{ color: 'var(--text-2)' }}>{col.name}</span>
                                 <span style={{ color: 'var(--text-4)', fontSize: '0.75rem' }}>{col.type.toLowerCase()}</span>

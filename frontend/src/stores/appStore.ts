@@ -6,8 +6,11 @@
  */
 
 import { create } from 'zustand';
-import type { AppMode, ChatMessage, DocumentInfo, ServiceHealth, AgentFileInfo } from '@/lib/types';
+import type { AppMode, ChatMessage, DocumentInfo, ModelInfo, ServiceHealth, AgentFileInfo } from '@/lib/types';
 import { DEFAULT_MODEL, DEFAULT_TEMPERATURE } from '@/lib/constants';
+import { getModels } from '@/lib/api';
+
+let _modelsPromise: Promise<void> | null = null;
 
 interface AppState {
   // ── Mode ──
@@ -17,13 +20,21 @@ interface AppState {
   // ── Model & Temperature ──
   currentModel: string;
   setCurrentModel: (model: string) => void;
+  availableModels: ModelInfo[];
+  modelsLoaded: boolean;
+  loadModels: () => Promise<void>;
   temperature: number;
   setTemperature: (temp: number) => void;
+
+  // ── Conversation Persistence ──
+  conversationId: string | null;
+  setConversationId: (id: string | null) => void;
 
   // ── Chat ──
   messages: ChatMessage[];
   addMessage: (msg: ChatMessage) => void;
   updateMessage: (id: string, patch: Partial<ChatMessage>) => void;
+  setMessages: (messages: ChatMessage[]) => void;
   clearMessages: (mode?: AppMode) => void;
   isStreaming: boolean;
   setIsStreaming: (v: boolean) => void;
@@ -48,7 +59,7 @@ interface AppState {
   setHealth: (patch: Partial<ServiceHealth>) => void;
 }
 
-export const useAppStore = create<AppState>((set) => ({
+export const useAppStore = create<AppState>((set, get) => ({
   // ── Mode ──
   mode: 'chat',
   setMode: (mode) => set({ mode }),
@@ -56,8 +67,40 @@ export const useAppStore = create<AppState>((set) => ({
   // ── Model & Temperature ──
   currentModel: DEFAULT_MODEL,
   setCurrentModel: (currentModel) => set({ currentModel }),
+  availableModels: [],
+  modelsLoaded: false,
+  loadModels: async () => {
+    if (get().modelsLoaded) return;
+    if (_modelsPromise) return _modelsPromise;
+    _modelsPromise = getModels()
+      .then((data) => {
+        const models = data.models || [];
+        const storeModel = get().currentModel;
+        const hasCurrent = models.some((m) => m.name === storeModel);
+        const nextModel =
+          data.default_model && (!storeModel || !hasCurrent)
+            ? data.default_model
+            : storeModel;
+        set({ availableModels: models, modelsLoaded: true, currentModel: nextModel });
+      })
+      .catch(() => {
+        const fallbackModel = get().currentModel || DEFAULT_MODEL;
+        set({
+          availableModels: [{ name: fallbackModel, size: null, modified_at: null }],
+          modelsLoaded: false,
+        });
+      })
+      .finally(() => {
+        _modelsPromise = null;
+      });
+    return _modelsPromise;
+  },
   temperature: DEFAULT_TEMPERATURE,
   setTemperature: (temperature) => set({ temperature }),
+
+  // ── Conversation Persistence ──
+  conversationId: null,
+  setConversationId: (conversationId) => set({ conversationId }),
 
   // ── Chat ──
   messages: [],
@@ -66,9 +109,11 @@ export const useAppStore = create<AppState>((set) => ({
     set((s) => ({
       messages: s.messages.map((m) => (m.id === id ? { ...m, ...patch } : m)),
     })),
+  setMessages: (messages) => set({ messages }),
   clearMessages: (mode) =>
     set((s) => ({
       messages: mode ? s.messages.filter((m) => m.mode !== mode) : [],
+      conversationId: null,
     })),
   isStreaming: false,
   setIsStreaming: (isStreaming) => set({ isStreaming }),

@@ -4,16 +4,17 @@
  * Admin Panel — user management + dataset permission management (admin only).
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
   ArrowLeft, Shield, Users, Trash2, RefreshCw, Database,
-  Lock, Unlock, ChevronDown, ChevronRight, Tag, Check, X
+  Lock, Unlock, ChevronDown, ChevronRight, UserX, UserCheck
 } from 'lucide-react';
 import AmbientBackground from '@/components/layout/AmbientBackground';
 import Sidebar from '@/components/layout/Sidebar';
 import AuthGuard from '@/components/auth/AuthGuard';
-import { authFetch, listUsers, changeUserRole, deactivateUser, type AuthUser } from '@/lib/auth';
+import { authFetch, listUsers, changeUserRole, deactivateUser, setUserActive, type AuthUser } from '@/lib/auth';
+import { pushToast } from '@/hooks/useToast';
 
 interface CatalogEntry {
   id: number;
@@ -37,31 +38,47 @@ export default function AdminPage() {
   const [userPerms, setUserPerms] = useState<UserPermission[]>([]);
   const [loadingPerms, setLoadingPerms] = useState(false);
 
-  useEffect(() => {
-    loadUsers();
-    loadEntries();
+  const loadUsers = useCallback(async () => {
+    try { setUsers(await listUsers()); } catch {
+      pushToast({ type: 'error', title: 'Failed to load users' });
+    }
   }, []);
 
-  const loadUsers = async () => {
-    try { setUsers(await listUsers()); } catch {}
-  };
-
-  const loadEntries = async () => {
+  const loadEntries = useCallback(async () => {
     try {
       const res = await authFetch('/api/governance/catalog');
-      const data = await res.json();
-      if (Array.isArray(data)) setEntries(data);
-    } catch {}
-  };
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) setEntries(data);
+      }
+    } catch {
+      pushToast({ type: 'error', title: 'Failed to load catalog entries' });
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadUsers();
+      void loadEntries();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadUsers, loadEntries]);
 
   const loadUserPermissions = async (userId: string) => {
     setLoadingPerms(true);
     try {
-      const res = await authFetch(`/api/governance/permissions/${userId}`);
+      const res = await authFetch(`/api/governance/permissions/${encodeURIComponent(userId)}`);
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to load user permissions' });
+        return;
+      }
       const data = await res.json();
       if (Array.isArray(data)) setUserPerms(data);
-    } catch {}
-    setLoadingPerms(false);
+    } catch {
+      pushToast({ type: 'error', title: 'Network error loading permissions' });
+    } finally {
+      setLoadingPerms(false);
+    }
   };
 
   const selectUser = (user: AuthUser) => {
@@ -78,26 +95,42 @@ export default function AdminPage() {
     try {
       const newRole = currentRole === 'admin' ? 'employee' : 'admin';
       await changeUserRole(userId, newRole);
+      pushToast({ type: 'success', title: `Role updated to ${newRole}` });
       loadUsers();
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to change role');
+      pushToast({ type: 'error', title: 'Role change failed', message: err instanceof Error ? err.message : 'Failed to change role' });
+    }
+  };
+
+  const toggleActive = async (user: AuthUser) => {
+    try {
+      await setUserActive(user.id, !user.is_active);
+      pushToast({ type: 'success', title: user.is_active ? 'Account deactivated' : 'Account reactivated' });
+      loadUsers();
+    } catch (err) {
+      pushToast({ type: 'error', title: 'Status update failed', message: err instanceof Error ? err.message : 'Failed to update status' });
     }
   };
 
   const deactivate = async (userId: string) => {
-    if (!confirm('Delete this user?')) return;
+    if (!confirm('Permanently delete this user account? This cannot be undone.')) return;
     try {
       await deactivateUser(userId);
+      pushToast({ type: 'success', title: 'User permanently deleted' });
+      if (selectedUser?.id === userId) {
+        setSelectedUser(null);
+        setUserPerms([]);
+      }
       loadUsers();
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to delete user');
+      pushToast({ type: 'error', title: 'Delete failed', message: err instanceof Error ? err.message : 'Failed to delete user' });
     }
   };
 
   const grantAccess = async (entryId: number) => {
     if (!selectedUser) return;
     try {
-      await authFetch('/api/governance/permissions', {
+      const res = await authFetch('/api/governance/permissions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -106,15 +139,29 @@ export default function AdminPage() {
           access_level: 'read',
         }),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        pushToast({ type: 'error', title: 'Grant failed', message: err.detail });
+        return;
+      }
       loadUserPermissions(selectedUser.id);
-    } catch {}
+    } catch {
+      pushToast({ type: 'error', title: 'Network error', message: 'Could not grant permission' });
+    }
   };
 
   const revokeAccess = async (permId: number) => {
     try {
-      await authFetch(`/api/governance/permissions/${permId}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/governance/permissions/${permId}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        pushToast({ type: 'error', title: 'Revoke failed', message: err.detail });
+        return;
+      }
       if (selectedUser) loadUserPermissions(selectedUser.id);
-    } catch {}
+    } catch {
+      pushToast({ type: 'error', title: 'Network error', message: 'Could not revoke permission' });
+    }
   };
 
   const isGranted = (entryId: number) => userPerms.some(p => p.catalog_entry_id === entryId);
@@ -213,11 +260,22 @@ export default function AdminPage() {
                             <button className="governance-add-btn" onClick={(e) => { e.stopPropagation(); toggleRole(u.id, u.role); }}>
                               <RefreshCw size={12} /> {u.role === 'admin' ? 'Demote' : 'Promote'}
                             </button>
-                            {u.is_active && (
-                              <button className="governance-add-btn" style={{ color: 'var(--red)' }} onClick={(e) => { e.stopPropagation(); deactivate(u.id); }}>
-                                <Trash2 size={12} />
-                              </button>
-                            )}
+                            <button
+                              className="governance-add-btn"
+                              style={{ color: u.is_active ? 'var(--amber)' : 'var(--green)' }}
+                              onClick={(e) => { e.stopPropagation(); toggleActive(u); }}
+                              title={u.is_active ? 'Deactivate account' : 'Reactivate account'}
+                            >
+                              {u.is_active ? <><UserX size={12} /> Deactivate</> : <><UserCheck size={12} /> Activate</>}
+                            </button>
+                            <button
+                              className="governance-add-btn"
+                              style={{ color: 'var(--red)' }}
+                              onClick={(e) => { e.stopPropagation(); deactivate(u.id); }}
+                              title="Permanently delete account"
+                            >
+                              <Trash2 size={12} />
+                            </button>
                           </div>
                         </td>
                       </tr>

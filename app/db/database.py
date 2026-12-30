@@ -8,22 +8,39 @@ Database file: data/eurekax.db
 import logging
 from pathlib import Path
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+
+from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
 # ── Database path ──
 DB_DIR = Path("data")
 DB_DIR.mkdir(parents=True, exist_ok=True)
-DATABASE_URL = f"sqlite+aiosqlite:///{DB_DIR / 'eurekax.db'}"
+_default_db_url = f"sqlite+aiosqlite:///{DB_DIR / 'eurekax.db'}"
+DATABASE_URL = (get_settings().DATABASE_URL or _default_db_url).strip()
 
 # ── Engine ──
 engine = create_async_engine(
     DATABASE_URL,
     echo=False,
-    connect_args={"check_same_thread": False},
+    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
 )
+
+
+@event.listens_for(engine.sync_engine, "connect")
+def _set_sqlite_pragmas(dbapi_connection, _connection_record):
+    """Enable SQLite foreign-key enforcement and WAL/busy_timeout safely."""
+    if not DATABASE_URL.startswith("sqlite"):
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=5000")
+    finally:
+        cursor.close()
 
 # ── Session factory ──
 async_session = async_sessionmaker(
@@ -50,6 +67,7 @@ async def init_db() -> None:
     import app.services.pipeline_service  # noqa: F401 — Pipeline, PipelineRun
     import app.services.scheduler_service  # noqa: F401 — ScheduledJob
     import app.security.anomaly_detector  # noqa: F401 — SecurityAlert
+    import app.auth.security  # noqa: F401 — RevokedToken
     import app.services.okf_service  # noqa: F401 — KnowledgePackage, KnowledgeNode, KnowledgeEdge
     import app.services.conversation_service  # noqa: F401 — Conversation, Message
 

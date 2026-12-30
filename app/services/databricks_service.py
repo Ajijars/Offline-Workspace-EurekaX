@@ -31,14 +31,28 @@ class DatabricksService:
         catalog: Optional[str] = None,
         schema: Optional[str] = None,
         max_rows: int = 200,
+        *,
+        user_role: str = "employee",
     ) -> dict[str, Any]:
         """
         Execute SQL against a Databricks SQL warehouse.
 
         Returns rows/columns on success, or an error dict if Databricks
-        is not configured or the query fails.
+        is not configured or the query fails. Applies non-admin read-only
+        query sanitization at the execution boundary (DB-level read-only PAT
+        permissions remain recommended for defense in depth).
         """
         settings = get_settings()
+        safe_max_rows = max(1, min(int(max_rows or 200), 5000))
+
+        if user_role != "admin":
+            from app.security.query_sanitizer import query_sanitizer
+            san = query_sanitizer.sanitize_sql(sql, role=user_role)
+            if not san.is_safe:
+                return {"success": False, "configured": self.is_configured(), "error": san.blocked_reason, "rows": [], "columns": []}
+            int_check = query_sanitizer.check_internal_tables(sql, role=user_role)
+            if not int_check.is_safe:
+                return {"success": False, "configured": self.is_configured(), "error": int_check.blocked_reason, "rows": [], "columns": []}
 
         if not self.is_configured():
             return {
@@ -63,9 +77,15 @@ class DatabricksService:
                 "columns": [],
             }
 
+        import re
         host = settings.DATABRICKS_HOST.replace("https://", "").replace("http://", "").rstrip("/")
         catalog = catalog or settings.DATABRICKS_CATALOG or None
         schema = schema or settings.DATABRICKS_SCHEMA or None
+
+        if catalog and not re.fullmatch(r"[A-Za-z0-9_.\-]+", catalog):
+            return {"success": False, "configured": True, "error": "Invalid Databricks catalog identifier", "rows": [], "columns": []}
+        if schema and not re.fullmatch(r"[A-Za-z0-9_.\-]+", schema):
+            return {"success": False, "configured": True, "error": "Invalid Databricks schema identifier", "rows": [], "columns": []}
 
         try:
             with dbsql.connect(
@@ -80,17 +100,20 @@ class DatabricksService:
                         cursor.execute(f"USE SCHEMA `{schema}`")
                     cursor.execute(sql)
                     columns = [col[0] for col in (cursor.description or [])]
-                    raw_rows = cursor.fetchmany(max_rows)
+                    raw_rows = cursor.fetchmany(safe_max_rows + 1)
+                    truncated = len(raw_rows) > safe_max_rows
+                    if truncated:
+                        raw_rows = raw_rows[:safe_max_rows]
                     rows = [self._serialize_row(columns, row) for row in raw_rows]
 
-            logger.info("[Databricks] Query returned %s rows", len(rows))
+            logger.info("[Databricks] Query returned %s rows (truncated=%s)", len(rows), truncated)
             return {
                 "success": True,
                 "configured": True,
                 "columns": columns,
                 "rows": rows,
                 "row_count": len(rows),
-                "truncated": len(rows) >= max_rows,
+                "truncated": truncated,
             }
         except Exception as e:
             logger.error("[Databricks] Query failed: %s", e)

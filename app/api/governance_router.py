@@ -7,6 +7,7 @@ Permission model:
 """
 
 import logging
+import re
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from typing import Optional
@@ -14,8 +15,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.security import get_current_user, require_admin
+from app.config import get_settings
 from app.db.database import get_db
 from app.db.models import User, Permission
+from app.security.query_sanitizer import redact_sql_for_history
 from app.services.audit_service import audit_service
 from app.services.catalog_service import catalog_service
 
@@ -129,6 +132,10 @@ async def get_catalog_entry(entry_id: int, user: User = Depends(get_current_user
 
 @governance_router.get("/catalog/{entry_id}/lineage")
 async def get_lineage(entry_id: int, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    if user.role != "admin":
+        permitted_ids = await _get_permitted_entry_ids(db, user)
+        if entry_id not in (permitted_ids or set()):
+            raise HTTPException(status_code=403, detail="You don't have access to this dataset")
     entry = await catalog_service.get_entry(db, entry_id)
     if not entry:
         raise HTTPException(status_code=404, detail="Catalog entry not found")
@@ -212,20 +219,50 @@ async def grant_permission(
         details={"granted_to": target_user.username, "access_level": body.access_level},
     )
 
-    # ── Native MySQL Provisioning ──
+    # ── Native MySQL Provisioning (never persisted to query_history, secrets redacted in logs) ──
     try:
-        if entry.get("data_source_id") == "sql" or "MySQL" in entry.get("description", ""):
+        settings = get_settings()
+        mysql_url = (settings.EUREKAX_MYSQL_URL or "").strip()
+        if mysql_url and (entry.get("data_source_id") == "sql" or "MySQL" in entry.get("description", "")):
+            from sqlalchemy.engine import make_url
             from app.services.sql_service import sql_service
-            MYSQL_URL = "mysql+aiomysql://root:root@localhost:3307/mysql"
-            table = entry["table_name"]
-            uname = target_user.username
-            # Create user if not exists and grant access
-            await sql_service.execute(db, sql=f"CREATE USER IF NOT EXISTS '{uname}'@'%' IDENTIFIED BY 'password';", connection_string=MYSQL_URL)
-            await sql_service.execute(db, sql=f"GRANT SELECT ON mysql.{table} TO '{uname}'@'%';", connection_string=MYSQL_URL)
-            await sql_service.execute(db, sql="FLUSH PRIVILEGES;", connection_string=MYSQL_URL)
-            logger.info(f"Granted native MySQL SELECT on {table} to {uname}")
+            table = str(entry.get("table_name", ""))
+            uname = str(target_user.username or "")
+            mysql_pw = (settings.EUREKAX_MYSQL_USER_PASSWORD or "").strip()
+            target_db = make_url(mysql_url).database or ""
+            if not re.fullmatch(r"[A-Za-z0-9_]+", table) or not re.fullmatch(r"[A-Za-z0-9_]+", uname):
+                raise ValueError("Unsafe SQL identifier for native MySQL provisioning")
+            if not target_db or not re.fullmatch(r"[A-Za-z0-9_]+", target_db):
+                raise ValueError("MySQL URL must specify a safe application database name")
+            if not mysql_pw:
+                logger.warning("EUREKAX_MYSQL_USER_PASSWORD not set; skipping native MySQL provisioning")
+            elif not re.fullmatch(r"[A-Za-z0-9_!@#$%^&*()\-+=.]+", mysql_pw):
+                raise ValueError("Unsupported characters in EUREKAX_MYSQL_USER_PASSWORD")
+            else:
+                await sql_service.execute(
+                    db,
+                    sql=f"CREATE USER IF NOT EXISTS '{uname}'@'%' IDENTIFIED BY '{mysql_pw}';",
+                    connection_string=mysql_url,
+                    user_role="admin",
+                    record_history=False,
+                )
+                await sql_service.execute(
+                    db,
+                    sql=f"GRANT SELECT ON `{target_db}`.`{table}` TO '{uname}'@'%';",
+                    connection_string=mysql_url,
+                    user_role="admin",
+                    record_history=False,
+                )
+                await sql_service.execute(
+                    db,
+                    sql="FLUSH PRIVILEGES;",
+                    connection_string=mysql_url,
+                    user_role="admin",
+                    record_history=False,
+                )
+                logger.info("Granted native MySQL SELECT on %s.%s to %s", target_db, table, uname)
     except Exception as e:
-        logger.error(f"Failed to grant native MySQL permission: {e}")
+        logger.error("Failed to grant native MySQL permission: %s", redact_sql_for_history(str(e)))
 
     return {
         "id": perm.id,
@@ -258,17 +295,36 @@ async def revoke_permission(
 
     # ── Native MySQL Revocation ──
     try:
+        settings = get_settings()
         entry = await catalog_service.get_entry(db, int(perm.resource_id))
-        if entry and target_user and (entry.get("data_source_id") == "sql" or "MySQL" in entry.get("description", "")):
+        mysql_url = (settings.EUREKAX_MYSQL_URL or "").strip()
+        if mysql_url and entry and target_user and (entry.get("data_source_id") == "sql" or "MySQL" in entry.get("description", "")):
+            from sqlalchemy.engine import make_url
             from app.services.sql_service import sql_service
-            MYSQL_URL = "mysql+aiomysql://root:root@localhost:3307/mysql"
-            table = entry["table_name"]
-            uname = target_user.username
-            await sql_service.execute(db, sql=f"REVOKE SELECT ON mysql.{table} FROM '{uname}'@'%';", connection_string=MYSQL_URL)
-            await sql_service.execute(db, sql="FLUSH PRIVILEGES;", connection_string=MYSQL_URL)
-            logger.info(f"Revoked native MySQL SELECT on {table} from {uname}")
+            table = str(entry.get("table_name", ""))
+            uname = str(target_user.username or "")
+            target_db = make_url(mysql_url).database or ""
+            if not re.fullmatch(r"[A-Za-z0-9_]+", table) or not re.fullmatch(r"[A-Za-z0-9_]+", uname):
+                raise ValueError("Unsafe SQL identifier for native MySQL revocation")
+            if not target_db or not re.fullmatch(r"[A-Za-z0-9_]+", target_db):
+                raise ValueError("MySQL URL must specify a safe application database name")
+            await sql_service.execute(
+                db,
+                sql=f"REVOKE SELECT ON `{target_db}`.`{table}` FROM '{uname}'@'%';",
+                connection_string=mysql_url,
+                user_role="admin",
+                record_history=False,
+            )
+            await sql_service.execute(
+                db,
+                sql="FLUSH PRIVILEGES;",
+                connection_string=mysql_url,
+                user_role="admin",
+                record_history=False,
+            )
+            logger.info("Revoked native MySQL SELECT on %s.%s from %s", target_db, table, uname)
     except Exception as e:
-        logger.error(f"Failed to revoke native MySQL permission: {e}")
+        logger.error("Failed to revoke native MySQL permission: %s", redact_sql_for_history(str(e)))
 
     await db.delete(perm)
     await db.commit()

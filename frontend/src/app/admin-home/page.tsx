@@ -5,13 +5,13 @@
  * Shows system overview, quick actions, recent activity, and database connectivity.
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
   Shield, Users, Database, Layers, Activity, Clock,
   ArrowRight, Zap, Server, Brain, Cpu, FileText,
-  GitBranch, Lock, Eye, BarChart3, Sparkles,
-  MonitorCheck, AlertTriangle, CheckCircle2, XCircle,
+  GitBranch, Lock, Eye, BarChart3,
+  MonitorCheck, CheckCircle2, XCircle,
   HardDrive,
 } from 'lucide-react';
 import AmbientBackground from '@/components/layout/AmbientBackground';
@@ -19,13 +19,20 @@ import Sidebar from '@/components/layout/Sidebar';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { useAuthStore } from '@/stores/authStore';
 import { authFetch, listUsers, type AuthUser } from '@/lib/auth';
+import { pushToast } from '@/hooks/useToast';
 
 interface AuditEntry {
   id: number;
   action: string;
-  username: string;
-  details: string;
+  username?: string;
+  user_id?: string;
+  details: string | Record<string, unknown> | null;
   timestamp: string;
+}
+
+interface HealthPayload {
+  status?: string;
+  services?: Record<string, { status?: string }>;
 }
 
 interface DbStatus {
@@ -38,37 +45,51 @@ export default function AdminHomePage() {
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditEntry[]>([]);
   const [dbStatus, setDbStatus] = useState<DbStatus | null>(null);
-  const [health, setHealth] = useState<Record<string, string>>({});
+  const [health, setHealth] = useState<HealthPayload | null>(null);
+  const [nowMs, setNowMs] = useState<number>(0);
 
-  useEffect(() => {
-    loadData();
-  }, []);
-
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     // Load users
-    try { setUsers(await listUsers()); } catch {}
+    try {
+      setUsers(await listUsers());
+    } catch {
+      pushToast({ type: 'error', title: 'Failed to load users' });
+    }
 
-    // Load audit logs
+    // Load audit logs ({ logs: [...], total, limit, offset })
     try {
       const res = await authFetch('/api/governance/audit?limit=5');
-      const data = await res.json();
-      if (Array.isArray(data)) setAuditLogs(data);
-    } catch {}
+      if (res.ok) {
+        const data = await res.json();
+        const rows = Array.isArray(data) ? data : (Array.isArray(data?.logs) ? data.logs : []);
+        setAuditLogs(rows);
+      }
+    } catch {
+      pushToast({ type: 'warning', title: 'Could not load recent activity' });
+    }
 
     // Load DB status
     try {
       const res = await authFetch('/api/db/status');
-      const data = await res.json();
-      setDbStatus(data);
-    } catch {}
+      if (res.ok) setDbStatus(await res.json());
+    } catch {
+      pushToast({ type: 'warning', title: 'Could not check database status' });
+    }
 
-    // Load health
+    // Load health ({ status, version, services: { ollama: { status }, ... } })
     try {
       const res = await fetch('/api/health');
-      const data = await res.json();
-      setHealth(data);
-    } catch {}
-  };
+      if (res.ok) setHealth(await res.json());
+    } catch {
+      pushToast({ type: 'warning', title: 'Could not fetch service health' });
+    }
+    setNowMs(Date.now());
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void loadData(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadData]);
 
   const adminCount = users.filter(u => u.role === 'admin').length;
   const employeeCount = users.filter(u => u.role === 'employee').length;
@@ -86,8 +107,8 @@ export default function AdminHomePage() {
   ];
 
   const getTimeAgo = (ts: string) => {
-    if (!ts) return '';
-    const diff = Date.now() - new Date(ts).getTime();
+    if (!ts || nowMs === 0) return '';
+    const diff = nowMs - new Date(ts).getTime();
     const mins = Math.floor(diff / 60000);
     if (mins < 1) return 'just now';
     if (mins < 60) return `${mins}m ago`;
@@ -214,11 +235,13 @@ export default function AdminHomePage() {
                             <span className="landing-activity-action">
                               {log.action.replace(/_/g, ' ')}
                             </span>
-                            {log.username && (
-                              <span className="landing-activity-user">by {log.username}</span>
+                            {(log.username || log.user_id) && (
+                              <span className="landing-activity-user">by {log.username || log.user_id?.slice(0, 8)}</span>
                             )}
                             {log.details && (
-                              <span className="landing-activity-details">{log.details}</span>
+                              <span className="landing-activity-details">
+                                {typeof log.details === 'string' ? log.details : JSON.stringify(log.details)}
+                              </span>
                             )}
                           </div>
                           <span className="landing-activity-time">
@@ -305,8 +328,9 @@ export default function AdminHomePage() {
                   { key: 'qdrant', label: 'Qdrant', icon: Database },
                   { key: 'langgraph', label: 'LangGraph', icon: Cpu },
                 ].map((svc) => {
-                  const status = health[svc.key];
-                  const isHealthy = status === 'healthy' || (status as unknown) === true;
+                  const isHealthy = svc.key === 'api'
+                    ? Boolean(health?.status)
+                    : health?.services?.[svc.key]?.status === 'healthy';
                   return (
                     <div key={svc.key} className="landing-health-item">
                       <svc.icon size={16} />

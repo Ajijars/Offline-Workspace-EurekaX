@@ -6,10 +6,8 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from typing import Optional
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.security import get_current_user
-from app.db.database import get_db
 from app.db.models import User
 from app.services.notebook_service import notebook_service
 
@@ -25,7 +23,8 @@ class UpdateNotebookRequest(BaseModel):
     cells: Optional[list] = None
 
 class AddCellRequest(BaseModel):
-    cell_type: str = Field(default="python", pattern="^(markdown|python|sql|mongodb)$")
+    # Only implemented cell types are accepted (mongodb execution is not implemented).
+    cell_type: str = Field(default="python", pattern="^(markdown|python|sql)$")
     after_cell_id: Optional[str] = None
 
 
@@ -64,6 +63,8 @@ async def update_notebook(notebook_id: str, body: UpdateNotebookRequest, user: U
     
     data = body.model_dump(exclude_none=True)
     updated_nb = notebook_service.update(notebook_id, data)
+    if not updated_nb:
+        raise HTTPException(status_code=404, detail="Notebook not found")
     return updated_nb
 
 @workspace_router.delete("/notebooks/{notebook_id}")
@@ -72,17 +73,21 @@ async def delete_notebook(notebook_id: str, user: User = Depends(get_current_use
     _require_nb_access(nb, user)
     
     deleted = notebook_service.delete(notebook_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Notebook not found")
     return {"status": "deleted"}
 
 
 # ── Cells ──
 
-@workspace_router.post("/notebooks/{notebook_id}/cells")
+@workspace_router.post("/notebooks/{notebook_id}/cells", status_code=201)
 async def add_cell(notebook_id: str, body: AddCellRequest, user: User = Depends(get_current_user)):
     nb = notebook_service.get(notebook_id)
     _require_nb_access(nb, user)
     
     cell = notebook_service.add_cell(notebook_id, cell_type=body.cell_type, after_cell_id=body.after_cell_id)
+    if not cell:
+        raise HTTPException(status_code=404, detail="Notebook not found")
     return cell
 
 @workspace_router.post("/notebooks/{notebook_id}/cells/{cell_id}/run")
@@ -90,7 +95,7 @@ async def run_cell(notebook_id: str, cell_id: str, user: User = Depends(get_curr
     nb = notebook_service.get(notebook_id)
     _require_nb_access(nb, user)
     
-    result = await notebook_service.run_cell(notebook_id, cell_id)
+    result = await notebook_service.run_cell(notebook_id, cell_id, user_role=user.role, user_id=user.id)
     if not result:
         raise HTTPException(status_code=404, detail="Notebook or cell not found")
     return result
@@ -104,3 +109,17 @@ async def get_versions(notebook_id: str, user: User = Depends(get_current_user))
     _require_nb_access(nb, user)
     
     return notebook_service.get_versions(notebook_id)
+
+
+@workspace_router.post("/notebooks/{notebook_id}/versions/{version_id}/restore")
+async def restore_version(notebook_id: str, version_id: str, user: User = Depends(get_current_user)):
+    nb = notebook_service.get(notebook_id)
+    _require_nb_access(nb, user)
+
+    try:
+        restored = notebook_service.restore_version(notebook_id, version_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not restored:
+        raise HTTPException(status_code=404, detail="Version not found")
+    return restored

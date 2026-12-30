@@ -38,8 +38,7 @@ async def planner_node(state: AgentState) -> AgentState:
 
     # If it's a very simple general query, skip planning to save time.
     if intent == "general" and len(query.split()) < 10:
-        state["plan"] = ["Answer the user directly."]
-        return state
+        return {**state, "plan": ["Answer the user directly."]}
 
     logger.info(f"[Planner] Generating plan for intent: {intent}")
 
@@ -50,6 +49,7 @@ async def planner_node(state: AgentState) -> AgentState:
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
+    plan_steps: list[str] = ["Execute the requested operation."]
     try:
         prompt = _PLANNER_PROMPT.format(query=query, intent=intent)
         result = await ollama_service.generate(
@@ -61,23 +61,19 @@ async def planner_node(state: AgentState) -> AgentState:
         # Extract JSON array
         json_match = re.search(r'\[.*?\]', raw, re.DOTALL)
         if json_match:
-            plan = json.loads(json_match.group())
-            if isinstance(plan, list):
-                state["plan"] = [str(p) for p in plan]
-            else:
-                state["plan"] = ["Execute the requested operation."]
-        else:
-            state["plan"] = ["Execute the requested operation."]
+            parsed = json.loads(json_match.group())
+            if isinstance(parsed, list) and parsed:
+                plan_steps = [str(p) for p in parsed]
 
-        step["result"] = f"Generated {len(state['plan'])} step plan."
-        logger.info(f"[Planner] Plan generated: {state['plan']}")
+        step["result"] = f"Generated {len(plan_steps)} step plan."
+        logger.info(f"[Planner] Plan generated: {plan_steps}")
 
     except Exception as e:
         logger.error(f"[Planner] Failed to generate plan: {e}")
-        state["plan"] = ["Execute the requested operation."]
         step["result"] = "Failed to generate plan."
 
-    # Append the planning step to the execution trace
-    state.setdefault("agent_steps", []).append(step)
-
-    return state
+    return {
+        **state,
+        "plan": plan_steps,
+        "agent_steps": state.get("agent_steps", []) + [step],
+    }

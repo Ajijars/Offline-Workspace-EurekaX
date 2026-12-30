@@ -6,7 +6,7 @@
 // ── Chat ──
 
 export interface Message {
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system';
   content: string;
 }
 
@@ -97,6 +97,9 @@ export interface DocumentInfo {
   filename: string;
   file_type: string;
   chunk_count: number;
+  owner_id?: string;
+  visibility?: string;
+  allowed_roles?: string[];
 }
 
 export interface DocumentListResponse {
@@ -214,4 +217,5 @@ export interface ChatMessage {
   isStreaming?: boolean;
   isPaused?: boolean;
   pendingNode?: string;
+  threadId?: string;
 }

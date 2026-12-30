@@ -88,21 +88,12 @@ async def vision_agent_node(state: AgentState) -> AgentState:
                 "agent_steps": state.get("agent_steps", []) + [step],
             }
 
-    # Find an image file (fallback for local file paths)
+    # Find an image file strictly from the files provided for this request
     image_file = None
     for fp in file_paths:
         if any(fp.lower().endswith(ext) for ext in _IMAGE_EXTENSIONS):
             image_file = fp
             break
-
-    if not image_file:
-        # Try uploads directory for image files
-        uploads = Path("uploads")
-        if uploads.exists():
-            for f in sorted(uploads.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-                if f.suffix.lower() in _IMAGE_EXTENSIONS:
-                    image_file = str(f)
-                    break
 
     if not image_file:
         answer = (
@@ -118,8 +109,15 @@ async def vision_agent_node(state: AgentState) -> AgentState:
         }
 
     try:
-        # 1. Extract text via OCR
-        ocr_result = await extract_image_text(image_file)
+        # 1. Extract text via OCR (owner/role-isolated)
+        from app.config import get_settings
+        meta = state.get("metadata") or {}
+        ocr_result = await extract_image_text(
+            image_file,
+            workspace_dir=get_settings().WORKSPACE_DIR,
+            user_id=meta.get("user_id"),
+            user_role=meta.get("user_role", "employee"),
+        )
 
         if not ocr_result.get("success"):
             raise RuntimeError(ocr_result.get("error", "OCR failed"))
@@ -131,13 +129,16 @@ async def vision_agent_node(state: AgentState) -> AgentState:
             f"Text chars: {len(ocr_result.get('text', ''))}"
         )
 
-        # 2. Generate answer
+        # 2. Generate answer (spotlight untrusted OCR text against visual prompt injection)
+        from app.security.guardrails import guardrails
+        ocr_text = ocr_result.get("text", "(no text extracted)") or "(no text extracted)"
+        wrapped_ocr, sec_rule = guardrails.spotlight_context([ocr_text[:4000]])
         prompt = _VISION_PROMPT.format(
             path=Path(image_file).name,
             width=ocr_result["width"],
             height=ocr_result["height"],
             mode=ocr_result["mode"],
-            text=ocr_result.get("text", "(no text extracted)") or "(no text extracted)",
+            text=f"{sec_rule}\n{wrapped_ocr}",
             question=query,
         )
         llm_result = await ollama_service.generate(prompt=prompt, temperature=0.4)

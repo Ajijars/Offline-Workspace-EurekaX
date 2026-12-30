@@ -25,12 +25,12 @@ _FILE_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {
+                    "file_path": {
                         "type": "string",
                         "description": "The path to the file to read"
                     }
                 },
-                "required": ["path"]
+                "required": ["file_path"]
             }
         }
     },
@@ -42,7 +42,7 @@ _FILE_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {
+                    "file_path": {
                         "type": "string",
                         "description": "The path to write the file to"
                     },
@@ -51,7 +51,7 @@ _FILE_TOOLS = [
                         "description": "The text content to write"
                     }
                 },
-                "required": ["path", "content"]
+                "required": ["file_path", "content"]
             }
         }
     },
@@ -63,7 +63,7 @@ _FILE_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {
+                    "directory": {
                         "type": "string",
                         "description": "The directory path to list (default: current directory)"
                     }
@@ -87,11 +87,12 @@ async def file_agent_node(state: AgentState) -> AgentState:
     """
     File agent node: parse operation intent → execute file tool → summarize result.
     """
-    import json, re
     query = state["user_query"]
-    file_paths = state.get("file_paths", [])
     settings = get_settings()
     workspace = settings.WORKSPACE_DIR
+    meta = state.get("metadata") or {}
+    user_id = meta.get("user_id")
+    user_role = meta.get("user_role", "employee")
 
     logger.info(f"[File Agent] Processing: {query[:80]!r}")
 
@@ -126,8 +127,10 @@ async def file_agent_node(state: AgentState) -> AgentState:
             logger.info(f"[File Agent] Tool Call: {func_name} with args {args}")
             
             if func_name == "list_files":
-                dir_path = args.get("path", ".")
-                tool_result = await list_files(dir_path, workspace_dir=workspace)
+                dir_path = args.get("directory") or args.get("path") or "."
+                tool_result = await list_files(
+                    dir_path, workspace_dir=workspace, user_id=user_id, user_role=user_role
+                )
                 if tool_result.get("success"):
                     entries = tool_result.get("entries", [])
                     result_text = f"Directory '{dir_path}' contains {len(entries)} items:\n"
@@ -139,25 +142,43 @@ async def file_agent_node(state: AgentState) -> AgentState:
                 else:
                     result_text = f"Error: {tool_result.get('error')}"
                 step["action"] = f"list_files({dir_path})"
-                
+
             elif func_name == "read_file":
-                path = args.get("path", ".")
-                tool_result = await read_file(path, workspace_dir=workspace)
-                if tool_result.get("success"):
-                    result_text = f"File: {tool_result['path']} ({tool_result['size_bytes']} bytes)\n\n"
-                    result_text += tool_result["content"]
+                path = args.get("file_path") or args.get("path") or ""
+                if not path:
+                    result_text = "Error: file_path is required"
                 else:
-                    result_text = f"Error: {tool_result.get('error')}"
+                    tool_result = await read_file(
+                        path, workspace_dir=workspace, user_id=user_id, user_role=user_role
+                    )
+                    if tool_result.get("success"):
+                        result_text = f"File: {tool_result['path']} ({tool_result['size_bytes']} bytes)\n\n"
+                        result_text += tool_result["content"]
+                    else:
+                        result_text = f"Error: {tool_result.get('error')}"
                 step["action"] = f"read_file({path})"
-                
+
             elif func_name == "write_file":
-                path = args.get("path", "output.txt")
+                path = args.get("file_path") or args.get("path") or "output.txt"
                 content = args.get("content", "")
-                tool_result = await write_file(path, content, workspace_dir=workspace)
+                tool_result = await write_file(
+                    path, content, workspace_dir=workspace, user_id=user_id, user_role=user_role
+                )
                 if tool_result.get("success"):
                     result_text = f"File written successfully: {tool_result['path']} ({tool_result['size_bytes']} bytes)"
                 else:
                     result_text = f"Error: {tool_result.get('error')}"
+                try:
+                    from app.db.database import async_session
+                    from app.services.audit_service import audit_service
+                    async with async_session() as db:
+                        await audit_service.log(
+                            db, user_id=user_id, action="agent_write_file", resource_type="file",
+                            resource_id=path[:200],
+                            details={"success": bool(tool_result.get("success")), "bytes": tool_result.get("size_bytes", 0)},
+                        )
+                except Exception as aud_err:
+                    logger.warning("[File Agent] Audit log skipped: %s", aud_err)
                 step["action"] = f"write_file({path})"
                 
             else:
@@ -170,8 +191,10 @@ async def file_agent_node(state: AgentState) -> AgentState:
 
         step["result"] = result_text[:300]
 
-        # 3. Generate LLM summary
-        prompt = _FILE_ANSWER_PROMPT.format(question=query, result=result_text[:3000])
+        # 3. Generate LLM summary (spotlight untrusted file content against indirect injection)
+        from app.security.guardrails import guardrails
+        wrapped_res, sec_rule = guardrails.spotlight_context([result_text[:3000]])
+        prompt = _FILE_ANSWER_PROMPT.format(question=query, result=f"{sec_rule}\n{wrapped_res}")
         llm_result = await ollama_service.generate(prompt=prompt, temperature=0.3)
         answer = llm_result["response"]
 

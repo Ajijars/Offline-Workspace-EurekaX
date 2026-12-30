@@ -4,13 +4,14 @@
  * Security Dashboard — alerts, policies, anomaly monitoring (admin only).
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, Shield, AlertTriangle, CheckCircle, Eye } from 'lucide-react';
 import AmbientBackground from '@/components/layout/AmbientBackground';
 import Sidebar from '@/components/layout/Sidebar';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { authFetch } from '@/lib/auth';
+import { pushToast } from '@/hooks/useToast';
 
 interface SecurityAlertItem {
   id: number; alert_type: string; severity: string;
@@ -27,18 +28,23 @@ export default function SecurityPage() {
   const [alerts, setAlerts] = useState<SecurityAlertItem[]>([]);
   const [policies, setPolicies] = useState<Policies | null>(null);
 
-  useEffect(() => { loadData(); }, []);
-
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     try {
       const [alertRes, policyRes] = await Promise.all([
-        authFetch('/api/security/alerts').then(r => r.json()),
-        authFetch('/api/security/policies').then(r => r.json()),
+        authFetch('/api/security/alerts').then(r => (r.ok ? r.json() : [])),
+        authFetch('/api/security/policies').then(r => (r.ok ? r.json() : null)),
       ]);
-      setAlerts(alertRes);
-      setPolicies(policyRes);
-    } catch {}
-  };
+      setAlerts(Array.isArray(alertRes) ? alertRes : []);
+      if (policyRes) setPolicies(policyRes);
+    } catch {
+      pushToast({ type: 'error', title: 'Failed to load security dashboard' });
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void loadData(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadData]);
 
   const resolveAlert = async (id: number) => {
     await authFetch(`/api/security/alerts/${id}/resolve`, { method: 'PUT' });

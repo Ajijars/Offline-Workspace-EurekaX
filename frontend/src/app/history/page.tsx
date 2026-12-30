@@ -6,12 +6,14 @@
  */
 
 import { useEffect, useState, useCallback } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { MessageSquare, Plus, Trash2, Search, Bot, FileText } from 'lucide-react';
-import { useAuthStore } from '@/stores/authStore';
+import { ArrowLeft, MessageSquare, Plus, Trash2, Search, Bot, FileText, Archive, ArchiveRestore, Download } from 'lucide-react';
+import AmbientBackground from '@/components/layout/AmbientBackground';
+import Sidebar from '@/components/layout/Sidebar';
 import { authFetch } from '@/lib/auth';
 import { useAppStore } from '@/stores/appStore';
-import { useToast } from '@/hooks/useToast';
+import { pushToast } from '@/hooks/useToast';
 import AuthGuard from '@/components/auth/AuthGuard';
 
 const API_BASE = '/api';
@@ -22,6 +24,7 @@ interface Conversation {
   mode: 'chat' | 'rag' | 'agent';
   model?: string;
   message_count: number;
+  is_archived?: boolean;
   updated_at: string;
 }
 
@@ -62,31 +65,39 @@ function HistoryContent() {
   const router = useRouter();
   const clearMessages = useAppStore((s) => s.clearMessages);
   const setMode = useAppStore((s) => s.setMode);
-  const { toast } = useToast();
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [stats, setStats] = useState<{ total_conversations: number; total_messages: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (query = '', includeArchived = false) => {
     setLoading(true);
     try {
+      const params = new URLSearchParams({ limit: '100' });
+      if (includeArchived) params.set('include_archived', 'true');
+      if (query.trim()) params.set('q', query.trim());
       const [cRes, sRes] = await Promise.all([
-        authFetch(`${API_BASE}/conversations?limit=100`),
+        authFetch(`${API_BASE}/conversations?${params.toString()}`),
         authFetch(`${API_BASE}/conversations/stats`),
       ]);
       if (cRes.ok) setConversations((await cRes.json()).conversations ?? []);
       if (sRes.ok) setStats(await sRes.json());
     } catch {
-      toast.error('Failed to load history', 'Make sure the backend is running');
+      pushToast({ type: 'error', title: 'Failed to load history', message: 'Make sure the backend is running' });
     } finally {
       setLoading(false);
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      load(search, showArchived);
+    }, search ? 250 : 0);
+    return () => clearTimeout(timer);
+  }, [load, search, showArchived]);
 
   const handleNew = async () => {
     try {
@@ -98,7 +109,7 @@ function HistoryContent() {
     } finally {
       clearMessages();
       setMode('chat');
-      router.push('/');
+      router.push('/chat');
     }
   };
 
@@ -109,25 +120,70 @@ function HistoryContent() {
       const res = await authFetch(`${API_BASE}/conversations/${id}`, { method: 'DELETE' });
       if (res.ok) {
         setConversations((p) => p.filter((c) => c.id !== id));
-        toast.success('Deleted');
+        pushToast({ type: 'success', title: 'Deleted' });
       } else {
-        toast.error('Delete failed');
+        pushToast({ type: 'error', title: 'Delete failed' });
       }
     } catch {
-      toast.error('Network error');
+      pushToast({ type: 'error', title: 'Network error' });
     } finally {
       setDeleting(null);
     }
   };
 
-  const filtered = conversations.filter((c) =>
-    c.title.toLowerCase().includes(search.toLowerCase())
-  );
+  const handleArchiveToggle = async (conv: Conversation, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const targetArchived = !conv.is_archived;
+    try {
+      const res = await authFetch(`${API_BASE}/conversations/${conv.id}/archive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived: targetArchived }),
+      });
+      if (res.ok) {
+        pushToast({ type: 'success', title: targetArchived ? 'Archived' : 'Restored' });
+        load(search, showArchived);
+      } else {
+        pushToast({ type: 'error', title: 'Action failed' });
+      }
+    } catch {
+      pushToast({ type: 'error', title: 'Network error' });
+    }
+  };
+
+  const handleExport = async (conv: Conversation, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      const res = await authFetch(`${API_BASE}/conversations/${conv.id}/export?fmt=markdown`);
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Export failed' });
+        return;
+      }
+      const markdownText = await res.text();
+      const blob = new Blob([markdownText], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `conversation_${conv.id.slice(0, 8)}.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      pushToast({ type: 'error', title: 'Export failed' });
+    }
+  };
+
+  const filtered = conversations;
 
   return (
-    <div style={{ minHeight: '100vh', background: 'var(--bg-primary)', padding: '32px 24px', maxWidth: 820, margin: '0 auto' }}>
-      {/* Header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 28 }}>
+    <>
+      <AmbientBackground />
+      <div className="app-layout">
+        <Sidebar />
+        <main className="chat-main">
+          <div className="dashboard-page" style={{ maxWidth: 860, margin: '0 auto' }}>
+            <Link href="/chat" className="back-link"><ArrowLeft size={16} /> Back to Chat</Link>
+            {/* Header */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 28 }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: 'var(--text-primary)' }}>Chat History</h1>
           {stats && (
@@ -165,16 +221,26 @@ function HistoryContent() {
         </div>
       )}
 
-      {/* Search */}
-      <div style={{ position: 'relative', marginBottom: 16 }}>
-        <Search size={14} style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', pointerEvents: 'none' }} />
-        <input
-          className="form-input"
-          placeholder="Search conversations…"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          style={{ paddingLeft: 34, width: '100%' }}
-        />
+      {/* Search & Archived filter */}
+      <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginBottom: 16 }}>
+        <div style={{ position: 'relative', flex: 1 }}>
+          <Search size={14} style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', pointerEvents: 'none' }} />
+          <input
+            className="form-input"
+            placeholder="Search titles & message content…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            style={{ paddingLeft: 34, width: '100%' }}
+          />
+        </div>
+        <button
+          className="governance-add-btn"
+          onClick={() => setShowArchived((v) => !v)}
+          style={{ whiteSpace: 'nowrap' }}
+          title="Toggle archived conversations"
+        >
+          <Archive size={13} /> {showArchived ? 'Hide Archived' : 'Show Archived'}
+        </button>
       </div>
 
       {/* List */}
@@ -197,7 +263,7 @@ function HistoryContent() {
           {filtered.map((conv) => (
             <div
               key={conv.id}
-              onClick={() => router.push('/')}
+              onClick={() => router.push(`/chat?conv=${encodeURIComponent(conv.id)}`)}
               style={{
                 display: 'flex', alignItems: 'center', gap: 12,
                 padding: '13px 16px', background: 'var(--bg-card)',
@@ -237,6 +303,28 @@ function HistoryContent() {
                 </span>
               )}
               <button
+                onClick={(e) => handleExport(conv, e)}
+                style={{
+                  background: 'none', border: 'none', cursor: 'pointer',
+                  padding: 5, borderRadius: 6, flexShrink: 0,
+                  color: 'var(--text-muted)', opacity: 0.7,
+                }}
+                title="Export Markdown"
+              >
+                <Download size={14} />
+              </button>
+              <button
+                onClick={(e) => handleArchiveToggle(conv, e)}
+                style={{
+                  background: 'none', border: 'none', cursor: 'pointer',
+                  padding: 5, borderRadius: 6, flexShrink: 0,
+                  color: 'var(--text-muted)', opacity: 0.7,
+                }}
+                title={conv.is_archived ? 'Restore conversation' : 'Archive conversation'}
+              >
+                {conv.is_archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+              </button>
+              <button
                 onClick={(e) => handleDelete(conv.id, e)}
                 disabled={deleting === conv.id}
                 style={{
@@ -256,10 +344,13 @@ function HistoryContent() {
         </div>
       )}
 
-      <p style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 11, marginTop: 32 }}>
-        <span className="kbd">Ctrl+Shift+N</span> &nbsp;New chat &nbsp;·&nbsp; <span className="kbd">Ctrl+/</span> &nbsp;Toggle sidebar
-      </p>
-    </div>
+            <p style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 11, marginTop: 32 }}>
+              <span className="kbd">Ctrl+Shift+N</span> &nbsp;New chat &nbsp;·&nbsp; <span className="kbd">Ctrl+/</span> &nbsp;Toggle sidebar
+            </p>
+          </div>
+        </main>
+      </div>
+    </>
   );
 }
 

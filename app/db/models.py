@@ -55,7 +55,8 @@ class User(Base):
 
     # Relationships
     permissions = relationship("Permission", back_populates="user", cascade="all, delete-orphan")
-    audit_logs = relationship("AuditLog", back_populates="user", cascade="all, delete-orphan")
+    # Preserve security audit history independently of user lifecycle (FK ON DELETE SET NULL).
+    audit_logs = relationship("AuditLog", back_populates="user", passive_deletes=True)
 
     def __repr__(self) -> str:
         return f"<User {self.username} role={self.role}>"

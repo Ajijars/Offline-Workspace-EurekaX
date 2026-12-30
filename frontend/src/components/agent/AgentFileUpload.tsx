@@ -8,8 +8,10 @@
 import { useState, useRef, useCallback } from 'react';
 import { Upload, X } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
-import { AGENT_FILE_TYPES } from '@/lib/constants';
+import { AGENT_FILE_TYPES, MAX_FILE_SIZE_MB } from '@/lib/constants';
 import { uploadAgentFile } from '@/lib/api';
+
+const MAX_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
 
 export default function AgentFileUpload() {
   const agentFiles = useAppStore((s) => s.agentFiles);
@@ -28,7 +30,12 @@ export default function AgentFileUpload() {
       setUploading(true);
       try {
         for (let i = 0; i < files.length; i++) {
-          const saved = await uploadAgentFile(files[i]);
+          const file = files[i];
+          if (file.size > MAX_BYTES) {
+            setError(`${file.name} exceeds the ${MAX_FILE_SIZE_MB} MB limit`);
+            continue;
+          }
+          const saved = await uploadAgentFile(file);
           addAgentFile(saved);
         }
       } catch (err) {

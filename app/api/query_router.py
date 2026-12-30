@@ -68,6 +68,11 @@ async def execute_sql(
         await audit_service.log(db, user_id=user.id, action="blocked_query", resource_type="sql", details={"reason": sanitize.blocked_reason, "sql": body.sql[:500]})
         raise HTTPException(status_code=403, detail=sanitize.blocked_reason)
 
+    internal_chk = query_sanitizer.check_internal_tables(body.sql, role=user.role)
+    if not internal_chk.is_safe:
+        await audit_service.log(db, user_id=user.id, action="blocked_query", resource_type="sql", details={"reason": internal_chk.blocked_reason})
+        raise HTTPException(status_code=403, detail=internal_chk.blocked_reason)
+
     # Dataset Permission Check
     if user.role != "admin":
         import re
@@ -94,7 +99,8 @@ async def execute_sql(
     from app.services.sql_service import sql_service
     
     result = await sql_service.execute(
-        db, sql=body.sql, source_name=body.source_name, user_id=user.id, max_rows=body.max_rows
+        db, sql=body.sql, source_name=body.source_name, user_id=user.id, max_rows=body.max_rows,
+        user_role=user.role, enforce_read_only=(user.role != "admin"),
     )
     
     await audit_service.log(db, user_id=user.id, action="sql_query", resource_type="sql", details={"source": body.source_name, "rows": result.get("row_count", 0)})
@@ -102,7 +108,7 @@ async def execute_sql(
     # PII Scanning on Output
     if result.get("rows"):
         from app.security.guardrails import guardrails
-        rows_str = json.dumps(result["rows"])
+        rows_str = json.dumps(result["rows"], default=str)
         scan_res = guardrails.scan_output(rows_str, role=user.role)
         if not scan_res.is_safe:
             # Re-parse the sanitized JSON string if it was modified
@@ -154,15 +160,24 @@ async def generate_sql(
                 else:
                     schema_context += f"Columns: {', '.join([str(c) for c in columns])}\n\n"
     else:
-        # Fallback: scan catalog entries
+        # Fallback: scan catalog entries (respecting employee permissions)
         all_entries = await catalog_service.list_entries(db)
+        if user.role != "admin":
+            perm_res = await db.execute(
+                select(Permission.resource_id).where(
+                    Permission.user_id == user.id,
+                    Permission.resource_type == "catalog_entry",
+                )
+            )
+            permitted_ids = {int(r[0]) for r in perm_res.all()}
+            all_entries = [e for e in all_entries if e["id"] in permitted_ids]
         for entry in all_entries:
             if body.dataset_name and body.dataset_name.lower() in entry["table_name"].lower():
                 schema_context += f"Table: {entry['table_name']}\n"
                 if entry.get("schema"):
                     schema_context += f"Columns: {', '.join([c.get('name', '') for c in entry['schema']])}\n"
                 schema_context += "\n"
-            elif not body.dataset_name:  # if no specific dataset, provide all (truncated if too many)
+            elif not body.dataset_name:  # if no specific dataset, provide all permitted tables
                 schema_context += f"Table: {entry['table_name']}\n"
 
     # Select appropriate model:
@@ -231,15 +246,25 @@ async def get_sql_schema(
             raise HTTPException(status_code=404, detail="Data source not found")
             
         try:
-            config = json.loads(source.connection_config) if source.connection_config else {}
+            from app.services.catalog_service import decrypt_connection_config
+            config = decrypt_connection_config(source.connection_config)
             connection_string = config.get("connection_string")
-        except:
-            pass
+        except Exception:
+            connection_string = None
             
         # If there's no connection string (e.g. it's a CSV source or incomplete config),
         # don't fallback to the local SQLite DB! Instead, fetch from catalog_entries.
         if not connection_string:
             entries = await catalog_service.list_entries(db, source_id=source_id)
+            if user.role != "admin":
+                perm_res = await db.execute(
+                    select(Permission.resource_id).where(
+                        Permission.user_id == user.id,
+                        Permission.resource_type == "catalog_entry",
+                    )
+                )
+                permitted_ids = {int(r[0]) for r in perm_res.all()}
+                entries = [e for e in entries if e["id"] in permitted_ids]
             schema = []
             for entry in entries:
                 cols = [{"name": c["name"], "type": c.get("type", "TEXT")} for c in entry.get("schema", [])]
@@ -247,6 +272,17 @@ async def get_sql_schema(
             return {"schema": schema}
 
     schema = await sql_service.get_schema(db, connection_string)
+    if user.role != "admin":
+        perm_res = await db.execute(
+            select(Permission.resource_id).where(
+                Permission.user_id == user.id,
+                Permission.resource_type == "catalog_entry",
+            )
+        )
+        permitted_ids = {int(r[0]) for r in perm_res.all()}
+        all_entries = await catalog_service.list_entries(db)
+        permitted_names = {e["table_name"].lower() for e in all_entries if e["id"] in permitted_ids}
+        schema = [t for t in schema if t["table_name"].lower() in permitted_names]
     return {"schema": schema}
 
 
@@ -258,10 +294,19 @@ async def execute_mongodb(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Execute a MongoDB query."""
+    """Execute a sanitized MongoDB query."""
     allowed, reason = anomaly_detector.check_rate_limit(user.id)
     if not allowed:
         raise HTTPException(status_code=429, detail=reason)
+
+    raw_payload = json.dumps(body.filter if body.operation == "find" else body.pipeline)
+    check = query_sanitizer.sanitize_mongodb(raw_payload, role=user.role)
+    if not check.is_safe:
+        await audit_service.log(
+            db, user_id=user.id, action="blocked_query", resource_type="mongodb",
+            details={"reason": check.blocked_reason},
+        )
+        raise HTTPException(status_code=403, detail=check.blocked_reason)
 
     from app.services.mongodb_service import mongodb_service
     if not mongodb_service.available:

@@ -14,9 +14,86 @@ from typing import Optional
 from sqlalchemy import Column, DateTime, Integer, String, Text, select, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db.database import Base
 
 logger = logging.getLogger(__name__)
+
+_ENC_PREFIX = "enc::v1::"
+_CREDENTIAL_CONFIG_KEYS = frozenset({
+    "connection_string", "password", "pass", "pwd", "token", "access_token",
+    "secret", "api_key", "apikey", "client_secret", "private_key", "url", "uri", "dsn",
+})
+
+
+def _build_multi_fernet():
+    """Return MultiFernet([primary, *previous]) or None if no key is configured."""
+    settings = get_settings()
+    primary = (settings.DATA_SOURCE_ENCRYPTION_KEY or "").strip()
+    prev_raw = (getattr(settings, "DATA_SOURCE_ENCRYPTION_KEY_PREVIOUS", "") or "").strip()
+    previous = [k.strip() for k in prev_raw.split(",") if k.strip()]
+    if not primary:
+        return None
+    from cryptography.fernet import Fernet, MultiFernet
+    keys = [Fernet(primary.encode("utf-8"))]
+    keys.extend(Fernet(k.encode("utf-8")) for k in previous)
+    return MultiFernet(keys)
+
+
+def _contains_credentials(config: dict) -> bool:
+    for k, v in config.items():
+        kl = str(k).lower()
+        if kl in _CREDENTIAL_CONFIG_KEYS and v:
+            return True
+        if isinstance(v, dict) and _contains_credentials(v):
+            return True
+    return False
+
+
+def encrypt_connection_config(config: Optional[dict]) -> Optional[str]:
+    """
+    Encrypt connection_config JSON with Fernet/MultiFernet at rest.
+    Fails closed (raises RuntimeError) when DATA_SOURCE_ENCRYPTION_KEY is missing
+    and REQUIRE_CONNECTION_ENCRYPTION=True or config contains credential fields.
+    """
+    if not config:
+        return None
+    raw = json.dumps(config)
+    mf = _build_multi_fernet()
+    if mf is None:
+        settings = get_settings()
+        if settings.REQUIRE_CONNECTION_ENCRYPTION or _contains_credentials(config):
+            raise RuntimeError(
+                "DATA_SOURCE_ENCRYPTION_KEY is required to store DataSource.connection_config securely. "
+                "Generate one with: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
+            )
+        logger.warning("[Catalog] DATA_SOURCE_ENCRYPTION_KEY not set; storing non-credential config unencrypted.")
+        return raw
+    token = mf.encrypt(raw.encode("utf-8")).decode("utf-8")
+    return f"{_ENC_PREFIX}{token}"
+
+
+def decrypt_connection_config(stored: Optional[str]) -> dict:
+    """
+    Decrypt connection_config using MultiFernet (supports key rotation via
+    DATA_SOURCE_ENCRYPTION_KEY_PREVIOUS and read-only compatibility for legacy plaintext rows).
+    """
+    if not stored:
+        return {}
+    if stored.startswith(_ENC_PREFIX):
+        mf = _build_multi_fernet()
+        if mf is None:
+            raise RuntimeError("DATA_SOURCE_ENCRYPTION_KEY is required to decrypt stored connection_config")
+        raw = mf.decrypt(stored[len(_ENC_PREFIX):].encode("utf-8")).decode("utf-8")
+        return json.loads(raw)
+    logger.warning(
+        "[Catalog] Reading legacy plaintext data_sources.connection_config row; "
+        "run scripts/encrypt_data_sources.py with a verified backup to migrate."
+    )
+    try:
+        return json.loads(stored)
+    except (json.JSONDecodeError, TypeError):
+        return {}
 
 
 # ── Additional DB Models for Catalog ──
@@ -62,7 +139,7 @@ class CatalogService:
         src = DataSource(
             name=name,
             source_type=source_type,
-            connection_config=json.dumps(connection_config) if connection_config else None,
+            connection_config=encrypt_connection_config(connection_config),
             description=description,
             created_by=created_by,
         )

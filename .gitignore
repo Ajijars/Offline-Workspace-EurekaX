@@ -32,6 +32,8 @@ desktop.ini
 .env.local
 .env.production
 .env.*
+!.env.example
+!client/frontend/.env.local.example
 
 # Frontend
 node_modules/
@@ -41,12 +43,24 @@ frontend/.next/
 out/
 frontend/out/
 
-# Runtime data / Databases
+# Runtime data / Databases / Backups
 uploads/
 sandbox/
 workspace/
 qdrant_data/
 data/
+backups/
+certs/
+*.key
+*.pem
+*.crt
+*.csr
+*.pfx
+*.p12
+*.enc
+*.enc.sha256
+*.bak
+*.bak.*
 eurekax.db
 
 # Logs

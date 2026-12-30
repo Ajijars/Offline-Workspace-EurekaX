@@ -14,6 +14,19 @@ import { useAppStore } from '@/stores/appStore';
 import { getModels, getRAGStats, getAgentStatus } from '@/lib/api';
 import type { ModelInfo, RAGStatsResponse, AgentStatusResponse } from '@/lib/types';
 
+function StatusBadge({
+  status,
+}: {
+  status: 'healthy' | 'unhealthy' | 'checking';
+}) {
+  return (
+    <span className={`dash-status-badge ${status}`}>
+      <span className={`dash-status-dot ${status}`} />
+      {status === 'healthy' ? 'Online' : status === 'checking' ? 'Checking...' : 'Offline'}
+    </span>
+  );
+}
+
 export default function DashboardPage() {
   const { health } = useHealth();
   const currentModel = useAppStore((s) => s.currentModel);
@@ -33,17 +46,6 @@ export default function DashboardPage() {
       .then(setAgentStatus)
       .catch(() => {});
   }, []);
-
-  const StatusBadge = ({
-    status,
-  }: {
-    status: 'healthy' | 'unhealthy' | 'checking';
-  }) => (
-    <span className={`dash-status-badge ${status}`}>
-      <span className={`dash-status-dot ${status}`} />
-      {status === 'healthy' ? 'Online' : status === 'checking' ? 'Checking...' : 'Offline'}
-    </span>
-  );
 
   return (
     <AuthGuard>
@@ -154,10 +156,15 @@ export default function DashboardPage() {
                   </div>
                   <div className="dash-card-value">
                     {ragStats?.collection
-                      ? (ragStats.collection as Record<string, unknown>).vectors_count?.toString() ?? '—'
+                      ? ((ragStats.collection as Record<string, unknown>).vectors_count ??
+                          (ragStats.collection as Record<string, unknown>).accessible_chunks)?.toString() ?? '—'
                       : '—'}
                   </div>
-                  <div className="dash-card-label">Total vectors stored</div>
+                  <div className="dash-card-label">
+                    {ragStats?.collection && 'accessible_chunks' in (ragStats.collection as Record<string, unknown>)
+                      ? 'Accessible chunks'
+                      : 'Total vectors stored'}
+                  </div>
                 </div>
               </div>
             </div>

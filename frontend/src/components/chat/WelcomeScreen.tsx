@@ -5,7 +5,7 @@
  * keyboard hints, and quick-start prompts.
  */
 
-import { MessageSquare, FileText, Code, Bot, Layers, Zap, Search, BarChart3, Image } from 'lucide-react';
+import { MessageSquare, Code, Bot, Layers, Search, BarChart3, Image } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 
 interface CapCard {
@@ -68,8 +68,10 @@ const CAPABILITIES: CapCard[] = [
   },
 ];
 
+import type { AppMode } from '@/lib/types';
+
 interface WelcomeScreenProps {
-  onSend: (text: string, images?: string[]) => void;
+  onSend: (text: string, images?: string[], modeOverride?: AppMode) => void;
 }
 
 export default function WelcomeScreen({ onSend }: WelcomeScreenProps) {
@@ -78,7 +80,7 @@ export default function WelcomeScreen({ onSend }: WelcomeScreenProps) {
 
   const handleClick = (card: CapCard) => {
     setMode(card.mode);
-    setTimeout(() => onSend(card.prompt), 80);
+    onSend(card.prompt, undefined, card.mode);
   };
 
   return (

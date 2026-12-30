@@ -104,6 +104,7 @@ class PipelineService:
 
     async def run(
         self, db: AsyncSession, pipeline_id: str, triggered_by: Optional[str] = None,
+        user_role: str = "employee",
     ) -> dict:
         """Execute a pipeline's steps sequentially."""
         pipeline = await self.get(db, pipeline_id)
@@ -126,7 +127,7 @@ class PipelineService:
         try:
             for i, step in enumerate(steps):
                 step_start = time.monotonic()
-                step_result = await self._execute_step(db, step)
+                step_result = await self._execute_step(db, step, user_role=user_role, user_id=triggered_by)
                 step_result["step_index"] = i
                 step_result["duration_ms"] = int((time.monotonic() - step_start) * 1000)
                 step_results.append(step_result)
@@ -156,22 +157,63 @@ class PipelineService:
             "error": run.error_message,
         }
 
-    async def _execute_step(self, db: AsyncSession, step: dict) -> dict:
-        """Execute a single pipeline step."""
+    async def _execute_step(
+        self, db: AsyncSession, step: dict, user_role: str = "employee", user_id: Optional[str] = None,
+    ) -> dict:
+        """Execute a single pipeline step with query sanitization."""
         step_type = step.get("type", "unknown")
 
         if step_type == "query":
+            import re
+            from app.db.models import Permission
+            from app.security.query_sanitizer import query_sanitizer
+            from app.services.catalog_service import catalog_service
             from app.services.sql_service import sql_service
+
+            sql = step.get("sql", "")
+            check = query_sanitizer.sanitize_sql(sql, role=user_role)
+            if not check.is_safe:
+                return {"success": False, "type": "query", "row_count": 0, "error": check.blocked_reason}
+            int_check = query_sanitizer.check_internal_tables(sql, role=user_role)
+            if not int_check.is_safe:
+                return {"success": False, "type": "query", "row_count": 0, "error": int_check.blocked_reason}
+
+            if user_role != "admin":
+                entries = await catalog_service.list_entries(db)
+                perm_res = await db.execute(
+                    select(Permission.resource_id).where(
+                        Permission.user_id == user_id,
+                        Permission.resource_type == "catalog_entry",
+                    )
+                )
+                permitted_ids = {int(r[0]) for r in perm_res.all() if str(r[0]).isdigit()}
+                for entry in entries:
+                    if entry["id"] not in permitted_ids and re.search(rf"\b{re.escape(entry['table_name'])}\b", sql, re.IGNORECASE):
+                        return {"success": False, "type": "query", "row_count": 0, "error": f"Unauthorized dataset '{entry['table_name']}'"}
+
             result = await sql_service.execute(
-                db, sql=step.get("sql", ""), source_name=step.get("source", "local"),
+                db, sql=sql, source_name=step.get("source", "local"), user_id=user_id,
+                user_role=user_role, enforce_read_only=(user_role != "admin"),
             )
             return {"success": result.get("success", False), "type": "query", "row_count": result.get("row_count", 0), "error": result.get("error")}
 
         elif step_type == "python":
             from app.agents.tools import execute_python
-            result = await execute_python(step.get("code", ""))
-            logger.error(f"[execute_python raw result]: {result}")
-            return {"success": result.get("success", False), "type": "python", "output": result.get("stdout", "")[:1000], "error": result.get("stderr") or result.get("error") or str(result)}
+            result = await execute_python(
+                step.get("code", ""),
+                user_id=user_id,
+                user_role=user_role,
+            )
+            ok = result.get("success", False)
+            if not ok:
+                logger.warning("[Pipeline] Python step failed: %s", result.get("error") or result.get("stderr", "")[:300])
+            return {
+                "success": ok,
+                "type": "python",
+                "sandbox": result.get("sandbox", "unknown"),
+                "output": result.get("stdout", "")[:1000],
+                "error": None if ok else (result.get("stderr") or result.get("error") or "Execution failed"),
+            }
 
         elif step_type == "notify":
             logger.info("[Pipeline] Notify: %s", step.get("message", "Step complete"))
@@ -199,9 +241,13 @@ class PipelineService:
 
     @staticmethod
     def _pipeline_to_dict(p: Pipeline) -> dict:
+        try:
+            steps = json.loads(p.steps_json) if p.steps_json else []
+        except json.JSONDecodeError:
+            steps = []
         return {
             "id": p.id, "name": p.name, "description": p.description or "",
-            "steps": json.loads(p.steps_json) if p.steps_json else [],
+            "steps": steps,
             "created_by": p.created_by,
             "created_at": p.created_at.isoformat() if p.created_at else "",
         }

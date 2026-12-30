@@ -4,13 +4,15 @@
  * Audit Log Page — compliance trail viewer (admin only).
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { ArrowLeft, FileText, Filter, Download } from 'lucide-react';
+import { ArrowLeft, Filter, Download } from 'lucide-react';
 import AmbientBackground from '@/components/layout/AmbientBackground';
 import Sidebar from '@/components/layout/Sidebar';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { authFetch } from '@/lib/auth';
+import { downloadCsv } from '@/lib/csv';
+import { pushToast } from '@/hooks/useToast';
 
 interface AuditEntry {
   id: number; user_id: string; action: string;
@@ -24,25 +26,34 @@ export default function AuditPage() {
   const [total, setTotal] = useState(0);
   const [filterAction, setFilterAction] = useState('');
 
-  useEffect(() => { loadLogs(); }, [filterAction]);
-
-  const loadLogs = async () => {
+  const loadLogs = useCallback(async () => {
     try {
       const params = new URLSearchParams({ limit: '100' });
       if (filterAction) params.set('action', filterAction);
       const res = await authFetch(`/api/governance/audit?${params}`);
-      const data = await res.json();
-      setLogs(data.logs || []);
-      setTotal(data.total || 0);
-    } catch {}
-  };
+      if (res.ok) {
+        const data = await res.json();
+        setLogs(data.logs || []);
+        setTotal(data.total || 0);
+      } else {
+        pushToast({ type: 'error', title: 'Failed to load audit logs' });
+      }
+    } catch {
+      pushToast({ type: 'error', title: 'Network error loading audit logs' });
+    }
+  }, [filterAction]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void loadLogs(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadLogs]);
 
   const exportCSV = () => {
-    const header = 'ID,Timestamp,User,Action,Resource Type,Resource ID\n';
-    const rows = logs.map(l => `${l.id},"${l.timestamp}","${l.user_id}","${l.action}","${l.resource_type || ''}","${l.resource_id || ''}"`).join('\n');
-    const blob = new Blob([header + rows], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.href = url; a.download = 'audit_log.csv'; a.click();
+    downloadCsv(
+      'audit_log.csv',
+      ['ID', 'Timestamp', 'User', 'Action', 'Resource Type', 'Resource ID'],
+      logs.map(l => [l.id, l.timestamp, l.user_id, l.action, l.resource_type || '', l.resource_id || '']),
+    );
   };
 
   return (
@@ -63,10 +74,17 @@ export default function AuditPage() {
                   <option value="">All Actions</option>
                   <option value="login">Login</option>
                   <option value="register">Register</option>
+                  <option value="change_role">Change Role</option>
+                  <option value="delete_user">Delete User</option>
+                  <option value="grant_permission">Grant Permission</option>
+                  <option value="revoke_permission">Revoke Permission</option>
                   <option value="sql_query">SQL Query</option>
                   <option value="mongodb_query">MongoDB Query</option>
                   <option value="create_source">Create Source</option>
                   <option value="blocked_query">Blocked Query</option>
+                  <option value="pii_redacted">PII Redacted</option>
+                  <option value="okf_package_create">OKF Package Create</option>
+                  <option value="okf_export">OKF Export</option>
                 </select>
               </div>
               <button className="governance-add-btn" onClick={exportCSV}><Download size={14} /> Export CSV</button>

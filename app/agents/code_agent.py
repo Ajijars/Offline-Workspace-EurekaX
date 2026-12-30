@@ -85,25 +85,46 @@ async def code_agent_node(state: AgentState) -> AgentState:
         step["action"] = "code_generation + execution"
         step["result"] = f"Generated {len(code.splitlines())} lines of Python code"
 
-        # 2. Execute in sandbox
+        # 2. Execute in isolated sandbox (fail closed if Docker unavailable)
+        meta = state.get("metadata") or {}
         exec_result = await execute_python(
             code=code,
             timeout=120,
             sandbox_dir=settings.SANDBOX_DIR,
+            user_id=meta.get("user_id"),
+            user_role=meta.get("user_role", "employee"),
         )
+        sandbox_mode = exec_result.get("sandbox", "unknown")
 
         step["result"] += (
-            f" | Exit: {exec_result['exit_code']} | "
+            f" | Sandbox: {sandbox_mode} | Exit: {exec_result['exit_code']} | "
             f"Time: {exec_result.get('execution_time_ms', 0)}ms"
         )
 
-        # 3. Explain result
+        # Audit code execution attempt
+        try:
+            from app.db.database import async_session
+            from app.services.audit_service import audit_service
+            async with async_session() as db:
+                await audit_service.log(
+                    db, user_id=meta.get("user_id"), action="agent_execute_python", resource_type="sandbox",
+                    details={"sandbox": sandbox_mode, "success": bool(exec_result.get("success")), "exit_code": exec_result.get("exit_code")},
+                )
+        except Exception as aud_err:
+            logger.warning("[Code Agent] Audit log skipped: %s", aud_err)
+
+        stdout_text = exec_result.get("stdout") or "(no output)"
+        stderr_text = exec_result.get("stderr") or exec_result.get("error") or ""
+
+        # 3. Explain result (spotlight untrusted stdout/stderr)
+        from app.security.guardrails import guardrails
+        wrapped_out, sec_rule = guardrails.spotlight_context([stdout_text[:2000], stderr_text[:500]])
         prompt = _CODE_EXPLAIN_PROMPT.format(
             question=query,
             code=code,
             exit_code=exec_result["exit_code"],
-            stdout=exec_result.get("stdout", "")[:2000],
-            stderr=exec_result.get("stderr", "")[:500],
+            stdout=f"{sec_rule}\n{wrapped_out}",
+            stderr="(included inside spotlighted output above)" if stderr_text else "",
         )
         explain_result = await ollama_service.generate(prompt=prompt, temperature=0.3)
         answer_text = explain_result["response"]
@@ -111,11 +132,12 @@ async def code_agent_node(state: AgentState) -> AgentState:
         # Prepend code block and output to the answer
         answer = (
             f"**Generated Code:**\n```python\n{code}\n```\n\n"
-            f"**Output:**\n```\n{exec_result.get('stdout', '(no output)')}\n```\n\n"
+            f"**Sandbox:** `{sandbox_mode}`\n\n"
+            f"**Output:**\n```\n{stdout_text}\n```\n\n"
             f"**Explanation:**\n{answer_text}"
         )
-        if exec_result.get("stderr"):
-            answer += f"\n\n**Errors:**\n```\n{exec_result['stderr']}\n```"
+        if stderr_text:
+            answer += f"\n\n**Errors:**\n```\n{stderr_text}\n```"
 
     except Exception as e:
         logger.error(f"[Code Agent] Error: {e}", exc_info=True)

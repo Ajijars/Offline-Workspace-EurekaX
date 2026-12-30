@@ -80,7 +80,7 @@ export function clearAuth(): void {
  * Decode a JWT payload without verification (client-side only).
  * Returns null if the token is malformed.
  */
-function decodeJWTPayload(token: string): Record<string, unknown> | null {
+export function decodeJWTPayload(token: string): Record<string, unknown> | null {
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
@@ -104,29 +104,68 @@ function isTokenExpiringSoon(token: string, bufferSeconds = 300): boolean {
 }
 
 // ── Refresh Lock ──
-// Prevent multiple concurrent refresh calls
+// Share a single refresh promise across proactive checks, authFetch 401 retries,
+// fetchDirectWithAuth 401 retries, and authStore hydration.
 
-let _refreshPromise: Promise<boolean> | null = null;
+export type RefreshResult = 'ok' | 'rejected' | 'network_error';
+
+let _refreshPromise: Promise<RefreshResult> | null = null;
+
+async function performRefresh(): Promise<RefreshResult> {
+  const refreshToken = getStoredRefreshToken();
+  if (!refreshToken) return 'rejected';
+
+  // Check if refresh token itself is expired
+  if (isTokenExpiringSoon(refreshToken, 0)) {
+    clearAuth();
+    return 'rejected';
+  }
+
+  try {
+    const res = await fetch(`${API_BASE}/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    if (!res.ok) {
+      // Only clear credentials if backend explicitly rejected the token (401/403)
+      if (res.status === 401 || res.status === 403) {
+        clearAuth();
+        return 'rejected';
+      }
+      return 'network_error';
+    }
+    const data: TokenResponse = await res.json();
+    storeAuth(data);
+    return 'ok';
+  } catch {
+    // Network error during refresh (e.g. backend booting up or restarting)
+    // Do NOT clearAuth() here — retain session so user is not forcibly logged out
+    return 'network_error';
+  }
+}
+
+export async function tryRefreshWithStatus(): Promise<RefreshResult> {
+  if (_refreshPromise) return _refreshPromise;
+  _refreshPromise = performRefresh().finally(() => {
+    _refreshPromise = null;
+  });
+  return _refreshPromise;
+}
 
 /**
  * Ensure only one refresh is in-flight at a time.
  * All concurrent callers share the same promise.
  */
-async function ensureFreshToken(): Promise<boolean> {
+export async function ensureFreshToken(): Promise<boolean> {
   const token = getStoredToken();
   if (!token) return false;
 
   // Token is still fresh (more than 5 minutes remaining)
   if (!isTokenExpiringSoon(token, 300)) return true;
 
-  // Token is expiring soon or expired — refresh it
-  if (_refreshPromise) return _refreshPromise;
-
-  _refreshPromise = tryRefresh().finally(() => {
-    _refreshPromise = null;
-  });
-
-  return _refreshPromise;
+  // Token is expiring soon or expired — refresh it via shared lock
+  return (await tryRefreshWithStatus()) === 'ok';
 }
 
 // ── Authenticated Fetch Helper ──
@@ -143,22 +182,19 @@ export async function authFetch(url: string, init?: RequestInit): Promise<Respon
   let res = await resilientFetch(url, { ...init, headers, timeoutMs: 600_000 });
 
   if (res.status === 401) {
-    // Attempt automatic silent token refresh
-    const refreshed = await tryRefresh();
-    if (refreshed) {
+    // Attempt automatic silent token refresh via shared lock
+    const result = await tryRefreshWithStatus();
+    if (result === 'ok') {
       const newToken = getStoredToken();
       const retryHeaders = new Headers(init?.headers);
       if (newToken) {
         retryHeaders.set('Authorization', `Bearer ${newToken}`);
       }
       res = await resilientFetch(url, { ...init, headers: retryHeaders, timeoutMs: 600_000 });
-    } else {
-      // Refresh failed — only redirect to login if refresh token was actually rejected or missing
-      if (!getStoredRefreshToken()) {
-        clearAuth();
-        if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
-          window.location.href = '/login';
-        }
+    } else if (result === 'rejected' || !getStoredRefreshToken()) {
+      clearAuth();
+      if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
+        window.location.href = '/login';
       }
     }
   }
@@ -208,36 +244,7 @@ export async function login(req: LoginRequest): Promise<TokenResponse> {
 }
 
 export async function tryRefresh(): Promise<boolean> {
-  const refreshToken = getStoredRefreshToken();
-  if (!refreshToken) return false;
-
-  // Check if refresh token itself is expired
-  if (isTokenExpiringSoon(refreshToken, 0)) {
-    clearAuth();
-    return false;
-  }
-
-  try {
-    const res = await fetch(`${API_BASE}/auth/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: refreshToken }),
-    });
-    if (!res.ok) {
-      // Only clear credentials if backend explicitly rejected the token (401/403)
-      if (res.status === 401 || res.status === 403) {
-        clearAuth();
-      }
-      return false;
-    }
-    const data: TokenResponse = await res.json();
-    storeAuth(data);
-    return true;
-  } catch {
-    // Network error during refresh (e.g. backend booting up or restarting)
-    // Do NOT clearAuth() here — retain session so user is not forcibly logged out
-    return false;
-  }
+  return (await tryRefreshWithStatus()) === 'ok';
 }
 
 export async function getMe(): Promise<AuthUser> {
@@ -249,7 +256,7 @@ export async function listUsers(): Promise<AuthUser[]> {
 }
 
 export async function changeUserRole(userId: string, role: string): Promise<AuthUser> {
-  return authJson<AuthUser>(`${API_BASE}/auth/users/${userId}/role`, {
+  return authJson<AuthUser>(`${API_BASE}/auth/users/${encodeURIComponent(userId)}/role`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ role }),
@@ -257,7 +264,27 @@ export async function changeUserRole(userId: string, role: string): Promise<Auth
 }
 
 export async function deactivateUser(userId: string): Promise<void> {
-  const res = await authFetch(`${API_BASE}/auth/users/${userId}`, { method: 'DELETE' });
+  const res = await authFetch(`${API_BASE}/auth/users/${encodeURIComponent(userId)}`, { method: 'DELETE' });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(body.detail || `API error ${res.status}`);
+  }
+}
+
+export async function setUserActive(userId: string, isActive: boolean): Promise<AuthUser> {
+  return authJson<AuthUser>(`${API_BASE}/auth/users/${encodeURIComponent(userId)}/status`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ is_active: isActive }),
+  });
+}
+
+export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+  const res = await authFetch(`${API_BASE}/auth/change-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+  });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(body.detail || `API error ${res.status}`);
@@ -265,6 +292,18 @@ export async function deactivateUser(userId: string): Promise<void> {
 }
 
 export function logout(): void {
+  const token = getStoredToken();
+  const refreshToken = getStoredRefreshToken();
   clearAuth();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  fetch(`${API_BASE}/auth/logout`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ refresh_token: refreshToken }),
+    keepalive: true,
+  }).catch(() => {});
   window.location.href = '/login';
 }

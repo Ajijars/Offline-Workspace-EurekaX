@@ -19,10 +19,49 @@ interface MessageBubbleProps {
   onApprove?: (id: string) => void;
 }
 
+/**
+ * Extract a top-level `<think>...</think>` block while ignoring tags inside fenced code blocks.
+ */
+function extractThinkBlock(raw: string, isStreaming?: boolean): { thinkContent: string; mainContent: string } {
+  const thinkOpenRe = /<think>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = thinkOpenRe.exec(raw)) !== null) {
+    const startIdx = match.index;
+    const prefix = raw.slice(0, startIdx);
+    const fenceMatches = prefix.match(/```/g);
+    const insideFence = fenceMatches ? fenceMatches.length % 2 === 1 : false;
+    if (insideFence) continue;
+
+    const afterOpen = raw.slice(startIdx + match[0].length);
+    const closeMatch = afterOpen.match(/<\/think>/i);
+    if (closeMatch && closeMatch.index !== undefined) {
+      const inner = afterOpen.slice(0, closeMatch.index);
+      const rest = prefix + afterOpen.slice(closeMatch.index + closeMatch[0].length);
+      return {
+        thinkContent: isStreaming ? inner.replace(/^\s+/, '') : inner.trim(),
+        mainContent: isStreaming ? rest.replace(/^\s+/, '') : rest.trim(),
+      };
+    }
+    return {
+      thinkContent: isStreaming ? afterOpen.replace(/^\s+/, '') : afterOpen.trim(),
+      mainContent: isStreaming ? prefix.replace(/^\s+/, '') : prefix.trim(),
+    };
+  }
+  return { thinkContent: '', mainContent: raw };
+}
+
 export default function MessageBubble({ message, onApprove }: MessageBubbleProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [userToggledOpen, setUserToggledOpen] = useState<boolean | null>(null);
   const thinkContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   const toggleSpeech = useCallback(() => {
     if (!('speechSynthesis' in window)) return;
@@ -43,18 +82,9 @@ export default function MessageBubble({ message, onApprove }: MessageBubbleProps
     }
   }, [message.content, isPlaying]);
 
-  // Parse `<think>` tags from reasoning models
+  // Parse `<think>` tags from reasoning models (ignoring tags inside fenced code blocks)
   const rawContent = message.content || '';
-  let thinkContent = '';
-  let mainContent = rawContent;
-
-  const thinkMatch = rawContent.match(/<think>([\s\S]*?)(<\/think>|$)/i);
-  if (thinkMatch) {
-    // Preserve trailing whitespace while streaming so words don't bunch up
-    thinkContent = message.isStreaming ? thinkMatch[1].replace(/^\s+/, '') : thinkMatch[1].trim();
-    const afterThink = rawContent.replace(/<think>[\s\S]*?(<\/think>|$)/i, '');
-    mainContent = message.isStreaming ? afterThink.replace(/^\s+/, '') : afterThink.trim();
-  }
+  const { thinkContent, mainContent } = extractThinkBlock(rawContent, message.isStreaming);
 
   // Auto-collapse think block only when streaming finishes (unless user toggled)
   const isStillThinking = message.isStreaming && thinkContent && !mainContent;

@@ -4,7 +4,7 @@
  * Jobs Monitor Page — Centralized dashboard for ML Notebooks and Pipelines.
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ArrowLeft, GitBranch, FileText, Activity } from 'lucide-react';
@@ -30,11 +30,7 @@ export default function JobsPage() {
   const [jobs, setJobs] = useState<JobItem[]>([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    loadJobs();
-  }, []);
-
-  const loadJobs = async () => {
+  const loadJobs = useCallback(async () => {
     try {
       const res = await authFetch('/api/jobs');
       const data = await res.json();
@@ -44,13 +40,16 @@ export default function JobsPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void loadJobs(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadJobs]);
 
   const handleJobClick = (job: JobItem) => {
     if (job.type === 'notebook') {
-      // Navigate to Workspace. (Since we don't have deep linking for notebook id yet, 
-      // just go to the workspace where they can select it).
-      router.push('/workspace');
+      router.push(`/workspace?nb=${encodeURIComponent(job.id)}`);
     } else {
       router.push('/pipelines');
     }

@@ -23,11 +23,12 @@ export interface ToastMessage {
   duration?: number;
 }
 
-let _externalPush: ((t: Omit<ToastMessage, 'id'>) => void) | null = null;
+type ToastListener = (t: Omit<ToastMessage, 'id'>) => void;
+const _subscribers = new Set<ToastListener>();
 
 /** Call this from anywhere outside React (e.g. fetch utilities) */
 export function pushToast(t: Omit<ToastMessage, 'id'>) {
-  _externalPush?.(t);
+  _subscribers.forEach((fn) => fn(t));
 }
 
 export function useToast() {
@@ -50,11 +51,21 @@ export function useToast() {
     [dismiss]
   );
 
-  // Wire up external caller
+  // Register listener without clobbering sibling consumers & clean up timers on unmount
   useEffect(() => {
-    _externalPush = add;
-    return () => { _externalPush = null; };
+    _subscribers.add(add);
+    return () => {
+      _subscribers.delete(add);
+    };
   }, [add]);
+
+  useEffect(() => {
+    const activeTimers = timers.current;
+    return () => {
+      Object.values(activeTimers).forEach((timerId) => clearTimeout(timerId));
+      Object.keys(activeTimers).forEach((k) => delete activeTimers[k]);
+    };
+  }, []);
 
   const toast = {
     success: (title: string, message?: string) => add({ type: 'success', title, message }),

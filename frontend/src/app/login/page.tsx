@@ -5,8 +5,8 @@
  */
 
 import { useState, useEffect, Suspense } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
-import { login, register } from '@/lib/auth';
+import { useRouter } from 'next/navigation';
+import { login, register, getStoredUser } from '@/lib/auth';
 import { useAuthStore } from '@/stores/authStore';
 import {
   Shield,
@@ -23,7 +23,6 @@ import {
 
 function LoginForm() {
   const router = useRouter();
-  const searchParams = useSearchParams();
   const { isAuthenticated, hydrate, setUser } = useAuthStore();
   const [isRegister, setIsRegister] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -41,22 +40,10 @@ function LoginForm() {
 
   useEffect(() => {
     if (isAuthenticated) {
-      const stored = typeof window !== 'undefined' ? localStorage.getItem('eurekax_user') : null;
-      const u = stored ? JSON.parse(stored) : null;
+      const u = getStoredUser();
       router.replace(u?.role === 'admin' ? '/admin-home' : '/employee-home');
     }
   }, [isAuthenticated, router]);
-
-  useEffect(() => {
-    const roleParam = searchParams.get('role');
-    if (roleParam === 'admin') {
-      setEmail('admin@eurekax.io');
-      setPassword('admin123');
-    } else if (roleParam === 'employee') {
-      setEmail('rahul.ds@globaltech.com');
-      setPassword('employee123');
-    }
-  }, [searchParams]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

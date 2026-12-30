@@ -46,7 +46,13 @@ export default function ToastContainer() {
             <span className="toast-title">{t.title}</span>
             {t.message && <span className="toast-message">{t.message}</span>}
           </div>
-          <button className="toast-close" onClick={() => dismiss(t.id)} aria-label="Dismiss">×</button>
+          <button
+            className="toast-close"
+            onClick={(e) => { e.stopPropagation(); dismiss(t.id); }}
+            aria-label="Dismiss"
+          >
+            ×
+          </button>
         </div>
       ))}
     </div>

@@ -6,18 +6,19 @@
 
 import { Sun, Moon } from 'lucide-react';
 import { useThemeStore } from '@/stores/themeStore';
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
+
+const emptySubscribe = () => () => {};
 
 interface ThemeToggleProps {
   size?: 'sm' | 'md';
+  id?: string;
 }
 
-export default function ThemeToggle({ size = 'md' }: ThemeToggleProps) {
+export default function ThemeToggle({ size = 'md', id }: ThemeToggleProps) {
   const { theme, toggleTheme } = useThemeStore();
-  const [mounted, setMounted] = useState(false);
-
-  // Avoid hydration mismatch
-  useEffect(() => { setMounted(true); }, []);
+  // Hydration-safe client detection without synchronous setState in effect
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
 
   if (!mounted) return null;
 
@@ -26,7 +27,7 @@ export default function ThemeToggle({ size = 'md' }: ThemeToggleProps) {
 
   return (
     <button
-      id="theme-toggle-btn"
+      id={id}
       className={`${btnClass} theme-toggle-btn`}
       onClick={toggleTheme}
       title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}

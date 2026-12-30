@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { ArrowRight, Shield, Users, Zap, Database, Sparkles, BarChart, Lock, Code } from 'lucide-react';
+import { ArrowRight, Shield, Users, Database, Sparkles, Lock, Code } from 'lucide-react';
 import AmbientBackground from '@/components/layout/AmbientBackground';
 
 export default function LandingPage() {

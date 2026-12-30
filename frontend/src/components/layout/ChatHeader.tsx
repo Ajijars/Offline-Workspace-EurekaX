@@ -6,10 +6,10 @@
  */
 
 import { useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { useAppStore } from '@/stores/appStore';
 import { Menu, Trash2, ChevronDown, Cpu } from 'lucide-react';
 import ThemeToggle from '@/components/layout/ThemeToggle';
-import { getModels } from '@/lib/api';
 
 const MODE_CONFIG = {
   chat: {
@@ -29,45 +29,39 @@ const MODE_CONFIG = {
   },
 } as const;
 
-interface ModelInfo {
-  name: string;
-  size?: number | null;
-  modified_at?: string | null;
-}
-
-function formatSize(bytes: number | null): string {
-  if (!bytes) return '';
-  const gb = bytes / (1024 ** 3);
-  if (gb >= 1) return `${gb.toFixed(1)}GB`;
-  const mb = bytes / (1024 ** 2);
-  return `${mb.toFixed(0)}MB`;
+function formatSize(sizeGb: number | null | undefined): string {
+  if (sizeGb == null || Number.isNaN(Number(sizeGb))) return '';
+  return `${Number(sizeGb).toFixed(1)} GB`;
 }
 
 export default function ChatHeader() {
+  const router = useRouter();
   const mode = useAppStore((s) => s.mode);
   const currentModel = useAppStore((s) => s.currentModel);
   const setCurrentModel = useAppStore((s) => s.setCurrentModel);
+  const models = useAppStore((s) => s.availableModels);
+  const loadModels = useAppStore((s) => s.loadModels);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const clearMessages = useAppStore((s) => s.clearMessages);
 
-  const [models, setModels] = useState<ModelInfo[]>([]);
   const [showDropdown, setShowDropdown] = useState(false);
 
   const config = MODE_CONFIG[mode];
 
   useEffect(() => {
-    let mounted = true;
-    getModels()
-      .then((data) => {
-        if (mounted && data.models) setModels(data.models);
-      })
-      .catch(() => {});
-    return () => { mounted = false; };
-  }, []);
+    loadModels();
+  }, [loadModels]);
 
   const handleModelSelect = (name: string) => {
     setCurrentModel(name);
     setShowDropdown(false);
+  };
+
+  const handleNewChat = () => {
+    clearMessages(mode);
+    if (typeof window !== 'undefined' && window.location.search.includes('conv=')) {
+      router.replace('/chat');
+    }
   };
 
   return (
@@ -179,8 +173,9 @@ export default function ChatHeader() {
         <ThemeToggle />
         <button
           className="icon-btn icon-btn-md"
-          onClick={() => { clearMessages(mode); }}
+          onClick={handleNewChat}
           title="New chat (Ctrl+Shift+N)"
+          aria-label="New chat"
         >
           <Trash2 size={16} />
         </button>

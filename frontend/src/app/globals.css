@@ -3,7 +3,7 @@
    Clean, corporate design inspired by Databricks & Snowflake
    ═══════════════════════════════════════════════════════════ */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
+/* Offline-first font stack — no external Google Fonts CDN calls */
 
 /* ── Design Tokens ── */
 :root {

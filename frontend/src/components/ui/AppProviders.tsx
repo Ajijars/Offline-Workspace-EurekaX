@@ -5,9 +5,18 @@
  * Handles: toast notifications, keyboard shortcuts, connection resilience indicator.
  */
 
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 import ToastContainer from '@/components/ui/ToastContainer';
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
+
+function subscribeOnlineStatus(callback: () => void) {
+  window.addEventListener('online', callback);
+  window.addEventListener('offline', callback);
+  return () => {
+    window.removeEventListener('online', callback);
+    window.removeEventListener('offline', callback);
+  };
+}
 
 function GlobalSetup({ children }: { children: React.ReactNode }) {
   useKeyboardShortcuts();
@@ -15,19 +24,11 @@ function GlobalSetup({ children }: { children: React.ReactNode }) {
 }
 
 function OfflineBanner() {
-  const [offline, setOffline] = useState(false);
-
-  useEffect(() => {
-    const onOnline = () => setOffline(false);
-    const onOffline = () => setOffline(true);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    setOffline(!navigator.onLine);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-    };
-  }, []);
+  const offline = useSyncExternalStore(
+    subscribeOnlineStatus,
+    () => !navigator.onLine,
+    () => false,
+  );
 
   if (!offline) return null;
 
@@ -38,18 +39,18 @@ function OfflineBanner() {
         top: 0,
         left: 0,
         right: 0,
-        background: 'var(--color-error, #ef4444)',
-        color: '#fff',
+        background: 'rgba(245, 158, 11, 0.92)',
+        color: '#111827',
         textAlign: 'center',
-        padding: '8px',
-        fontSize: '13px',
+        padding: '6px 12px',
+        fontSize: '12px',
         fontWeight: 600,
         zIndex: 10000,
         letterSpacing: '0.01em',
       }}
-      role="alert"
+      role="status"
     >
-      ⚠ No internet connection detected — EurekaX operates fully offline. Some features may be unavailable.
+      Offline mode — local AI, RAG, SQL, and notebook features continue working without internet.
     </div>
   );
 }

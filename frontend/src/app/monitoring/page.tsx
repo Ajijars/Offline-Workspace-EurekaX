@@ -6,12 +6,16 @@
  */
 
 import { useEffect, useState, useCallback } from 'react';
+import Link from 'next/link';
 import {
-  Activity, Server, Database, HardDrive, Cpu, Wifi,
+  Activity, ArrowLeft, Server, Database, HardDrive, Cpu, Wifi,
   WifiOff, RefreshCw, Check, X, AlertTriangle,
 } from 'lucide-react';
+import AmbientBackground from '@/components/layout/AmbientBackground';
+import Sidebar from '@/components/layout/Sidebar';
 import { authFetch } from '@/lib/auth';
 import AuthGuard from '@/components/auth/AuthGuard';
+import { pushToast } from '@/hooks/useToast';
 
 const API_BASE = '/api';
 
@@ -48,9 +52,10 @@ const StatusBadge = ({ status }: { status: string }) => (
   </span>
 );
 
-function ServiceCard({ icon, name, data }: { icon: React.ReactNode; name: string; data: Record<string, any> | undefined }) {
+function ServiceCard({ icon, name, data }: { icon: React.ReactNode; name: string; data: Record<string, unknown> | undefined }) {
   if (!data) return null;
   const { status, ...rest } = data;
+  const statusStr = typeof status === 'string' ? status : 'unknown';
   return (
     <div style={{
       background: 'var(--bg-card)', border: '1px solid var(--border-subtle)',
@@ -58,10 +63,10 @@ function ServiceCard({ icon, name, data }: { icon: React.ReactNode; name: string
     }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <span style={{ color: status === 'healthy' ? '#22c55e' : '#ef4444' }}>{icon}</span>
+          <span style={{ color: statusStr === 'healthy' ? '#22c55e' : '#ef4444' }}>{icon}</span>
           <span style={{ fontWeight: 700, fontSize: 15, color: 'var(--text-primary)' }}>{name}</span>
         </div>
-        <StatusBadge status={status} />
+        <StatusBadge status={statusStr} />
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(120px, 1fr))', gap: 8 }}>
         {Object.entries(rest).map(([key, val]) => (
@@ -93,13 +98,20 @@ function MonitoringContent() {
       if (res.ok) {
         setData(await res.json());
         setLastRefresh(new Date());
+      } else {
+        pushToast({ type: 'warning', title: 'Health endpoint returned an error' });
       }
-    } catch {} finally {
+    } catch {
+      pushToast({ type: 'error', title: 'Backend health check unreachable' });
+    } finally {
       setLoading(false);
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void load(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [load]);
 
   useEffect(() => {
     if (!autoRefresh) return;
@@ -108,10 +120,15 @@ function MonitoringContent() {
   }, [autoRefresh, load]);
 
   return (
-    <div style={{ minHeight: '100vh', background: 'var(--bg-primary)', padding: '32px 28px' }}>
-      <div style={{ maxWidth: 900, margin: '0 auto' }}>
-        {/* Header */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 28 }}>
+    <>
+      <AmbientBackground />
+      <div className="app-layout">
+        <Sidebar />
+        <main className="chat-main">
+          <div className="dashboard-page" style={{ maxWidth: 960, margin: '0 auto' }}>
+            <Link href="/chat" className="back-link"><ArrowLeft size={16} /> Back to Chat</Link>
+            {/* Header */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 28 }}>
           <div>
             <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: 10 }}>
               <Activity size={22} /> System Monitor
@@ -173,21 +190,37 @@ function MonitoringContent() {
           </div>
         )}
 
-        {/* Service Cards */}
-        {data && (
-          <div style={{ display: 'grid', gap: 14 }}>
-            <ServiceCard icon={<Cpu size={18} />} name="Ollama LLM" data={data.services.ollama} />
-            <ServiceCard icon={<Database size={18} />} name="Qdrant Vectors" data={data.services.qdrant} />
-            <ServiceCard icon={<Server size={18} />} name="LangGraph Agents" data={data.services.langgraph} />
-            <ServiceCard icon={<Database size={18} />} name="SQLite Database" data={data.services.sqlite} />
-            <ServiceCard icon={<HardDrive size={18} />} name="System Resources" data={data.services.system ? { status: 'healthy', ...data.services.system } : undefined} />
+            {/* Service Cards */}
+            {data && (
+              <div style={{ display: 'grid', gap: 14 }}>
+                <ServiceCard icon={<Cpu size={18} />} name="Ollama LLM" data={data.services.ollama} />
+                <ServiceCard icon={<Database size={18} />} name="Qdrant Vectors" data={data.services.qdrant} />
+                <ServiceCard icon={<Server size={18} />} name="LangGraph Agents" data={data.services.langgraph} />
+                <ServiceCard icon={<Database size={18} />} name="SQLite Database" data={data.services.sqlite} />
+                <ServiceCard
+                  icon={<HardDrive size={18} />}
+                  name="System Resources"
+                  data={
+                    data.services.system
+                      ? {
+                          status:
+                            (data.services.system.disk_used_percent ?? 0) >= 90
+                              ? 'degraded'
+                              : 'healthy',
+                          ...data.services.system,
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+            )}
           </div>
-        )}
+        </main>
       </div>
-    </div>
+    </>
   );
 }
 
 export default function MonitoringPage() {
-  return <AuthGuard><MonitoringContent /></AuthGuard>;
+  return <AuthGuard requireAdmin><MonitoringContent /></AuthGuard>;
 }

@@ -7,6 +7,8 @@ export/import in JSON-LD format and AI enrichment.
 
 import json
 import logging
+import re
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -81,6 +83,36 @@ class EdgeCreate(BaseModel):
 
 
 # ══════════════════════════════════════════════
+# Access Control Helpers
+# ══════════════════════════════════════════════
+
+_MAX_OKF_IMPORT_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _validate_source_url(raw_url: str) -> str:
+    """Allow only empty strings or http/https URLs (prevents javascript:/data: stored XSS)."""
+    url = (raw_url or "").strip()
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="source_url must use http:// or https:// scheme")
+    return url
+
+
+def _require_pkg_access(pkg, user: User, *, write: bool = False):
+    """Enforce ownership / public / admin access control on OKF packages."""
+    if not pkg:
+        raise HTTPException(status_code=404, detail="Package not found")
+    is_owner = pkg.created_by == user.id
+    if user.role == "admin" or is_owner:
+        return pkg
+    if not write and pkg.is_public:
+        return pkg
+    raise HTTPException(status_code=403, detail="Not authorized to access this knowledge package")
+
+
+# ══════════════════════════════════════════════
 # Package Endpoints
 # ══════════════════════════════════════════════
 
@@ -91,8 +123,10 @@ async def list_packages(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """List all knowledge packages."""
-    packages = await okf_service.list_packages(db, user_id=user.id, search=search)
+    """List knowledge packages visible to the current user."""
+    packages = await okf_service.list_packages(
+        db, user_id=user.id, search=search, is_admin=(user.role == "admin")
+    )
     return packages
 
 
@@ -124,9 +158,7 @@ async def get_package(
     db: AsyncSession = Depends(get_db),
 ):
     """Get a single package with its nodes and edges."""
-    pkg = await okf_service.get_package(db, package_id)
-    if not pkg:
-        raise HTTPException(status_code=404, detail="Package not found")
+    pkg = _require_pkg_access(await okf_service.get_package(db, package_id), user, write=False)
 
     nodes = await okf_service.list_nodes(db, package_id)
     edges = await okf_service.list_edges(db, package_id)
@@ -145,10 +177,9 @@ async def update_package(
     db: AsyncSession = Depends(get_db),
 ):
     """Update package metadata."""
+    _require_pkg_access(await okf_service.get_package(db, package_id), user, write=True)
     updates = body.model_dump(exclude_none=True)
     pkg = await okf_service.update_package(db, package_id, **updates)
-    if not pkg:
-        raise HTTPException(status_code=404, detail="Package not found")
     return pkg.to_dict()
 
 
@@ -159,9 +190,8 @@ async def delete_package(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete a package and all its nodes/edges."""
-    deleted = await okf_service.delete_package(db, package_id)
-    if not deleted:
-        raise HTTPException(status_code=404, detail="Package not found")
+    _require_pkg_access(await okf_service.get_package(db, package_id), user, write=True)
+    await okf_service.delete_package(db, package_id)
     await audit_service.log(db, user_id=user.id, action="okf_package_delete", resource_type="okf_package", resource_id=package_id)
     return {"status": "deleted", "id": package_id}
 
@@ -179,6 +209,7 @@ async def list_nodes(
     db: AsyncSession = Depends(get_db),
 ):
     """List all nodes in a package."""
+    _require_pkg_access(await okf_service.get_package(db, package_id), user, write=False)
     return await okf_service.list_nodes(db, package_id, node_type=node_type)
 
 
@@ -190,15 +221,14 @@ async def create_node(
     db: AsyncSession = Depends(get_db),
 ):
     """Add a knowledge node to a package."""
-    pkg = await okf_service.get_package(db, package_id)
-    if not pkg:
-        raise HTTPException(status_code=404, detail="Package not found")
+    _require_pkg_access(await okf_service.get_package(db, package_id), user, write=True)
+    safe_url = _validate_source_url(body.source_url)
 
     node = await okf_service.create_node(
         db, package_id=package_id,
         node_type=body.node_type, label=body.label,
         description=body.description, content=body.content,
-        properties=body.properties, source_url=body.source_url,
+        properties=body.properties, source_url=safe_url,
         confidence=body.confidence,
         position_x=body.position_x, position_y=body.position_y,
     )
@@ -213,10 +243,14 @@ async def update_node(
     db: AsyncSession = Depends(get_db),
 ):
     """Update a knowledge node."""
-    updates = body.model_dump(exclude_none=True)
-    node = await okf_service.update_node(db, node_id, **updates)
-    if not node:
+    existing = await okf_service.get_node(db, node_id)
+    if not existing:
         raise HTTPException(status_code=404, detail="Node not found")
+    _require_pkg_access(await okf_service.get_package(db, existing.package_id), user, write=True)
+    updates = body.model_dump(exclude_none=True)
+    if "source_url" in updates:
+        updates["source_url"] = _validate_source_url(updates["source_url"])
+    node = await okf_service.update_node(db, node_id, **updates)
     return node.to_dict()
 
 
@@ -227,9 +261,11 @@ async def delete_node(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete a knowledge node and its connected edges."""
-    deleted = await okf_service.delete_node(db, node_id)
-    if not deleted:
+    existing = await okf_service.get_node(db, node_id)
+    if not existing:
         raise HTTPException(status_code=404, detail="Node not found")
+    _require_pkg_access(await okf_service.get_package(db, existing.package_id), user, write=True)
+    await okf_service.delete_node(db, node_id)
     return {"status": "deleted", "id": node_id}
 
 
@@ -245,6 +281,7 @@ async def list_edges(
     db: AsyncSession = Depends(get_db),
 ):
     """List all edges in a package."""
+    _require_pkg_access(await okf_service.get_package(db, package_id), user, write=False)
     return await okf_service.list_edges(db, package_id)
 
 
@@ -255,16 +292,16 @@ async def create_edge(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Create a relationship between two nodes."""
-    pkg = await okf_service.get_package(db, package_id)
-    if not pkg:
-        raise HTTPException(status_code=404, detail="Package not found")
+    """Create a relationship between two nodes in the same package."""
+    _require_pkg_access(await okf_service.get_package(db, package_id), user, write=True)
 
-    # Verify both nodes exist
+    # Verify both nodes exist AND belong to this package
     source = await okf_service.get_node(db, body.source_node_id)
     target = await okf_service.get_node(db, body.target_node_id)
     if not source or not target:
         raise HTTPException(status_code=404, detail="Source or target node not found")
+    if source.package_id != package_id or target.package_id != package_id:
+        raise HTTPException(status_code=400, detail="Source and target nodes must belong to the same package")
 
     edge = await okf_service.create_edge(
         db, package_id=package_id,
@@ -284,9 +321,15 @@ async def delete_edge(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete an edge."""
-    deleted = await okf_service.delete_edge(db, edge_id)
-    if not deleted:
+    from sqlalchemy import select
+    from app.services.okf_service import KnowledgeEdge
+
+    edge_res = await db.execute(select(KnowledgeEdge).where(KnowledgeEdge.id == edge_id))
+    edge = edge_res.scalar_one_or_none()
+    if not edge:
         raise HTTPException(status_code=404, detail="Edge not found")
+    _require_pkg_access(await okf_service.get_package(db, edge.package_id), user, write=True)
+    await okf_service.delete_edge(db, edge_id)
     return {"status": "deleted", "id": edge_id}
 
 
@@ -302,12 +345,12 @@ async def export_package(
     db: AsyncSession = Depends(get_db),
 ):
     """Export a package as OKF JSON-LD."""
+    _require_pkg_access(await okf_service.get_package(db, package_id), user, write=False)
     data = await okf_service.export_package(db, package_id)
-    if not data:
-        raise HTTPException(status_code=404, detail="Package not found")
     await audit_service.log(db, user_id=user.id, action="okf_export", resource_type="okf_package", resource_id=package_id)
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", package_id) or "package"
     return JSONResponse(content=data, headers={
-        "Content-Disposition": f'attachment; filename="okf_{package_id}.json"'
+        "Content-Disposition": f'attachment; filename="okf_{safe_id}.json"'
     })
 
 
@@ -321,11 +364,17 @@ async def import_package(
     if not file.filename or not file.filename.endswith(".json"):
         raise HTTPException(status_code=400, detail="Only .json files are accepted")
 
+    content = await file.read(_MAX_OKF_IMPORT_BYTES + 1)
+    if len(content) > _MAX_OKF_IMPORT_BYTES:
+        raise HTTPException(status_code=413, detail="Import file too large (max 10 MB)")
+
     try:
-        content = await file.read()
         data = json.loads(content)
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Invalid JSON file")
+
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="JSON root must be an object")
 
     pkg = await okf_service.import_package(db, data, created_by=user.id)
     await audit_service.log(db, user_id=user.id, action="okf_import", resource_type="okf_package", resource_id=pkg.id, details={"name": pkg.name})
@@ -344,9 +393,7 @@ async def enrich_package(
     db: AsyncSession = Depends(get_db),
 ):
     """Use AI to suggest new nodes and relationships."""
-    pkg = await okf_service.get_package(db, package_id)
-    if not pkg:
-        raise HTTPException(status_code=404, detail="Package not found")
+    _require_pkg_access(await okf_service.get_package(db, package_id), user, write=True)
 
     from app.services.llm_service import ollama_service
     suggestions = await okf_service.enrich_with_ai(db, package_id, ollama_service)
@@ -364,4 +411,4 @@ async def get_stats(
     db: AsyncSession = Depends(get_db),
 ):
     """Get OKF system statistics."""
-    return await okf_service.get_stats(db)
+    return await okf_service.get_stats(db, user_id=user.id, is_admin=(user.role == "admin"))

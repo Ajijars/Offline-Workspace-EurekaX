@@ -1,11 +1,13 @@
 /**
- * API Client — typed fetch wrappers for all FastAPI endpoints.
+ * API Client — typed authenticated fetch wrappers for FastAPI endpoints.
  *
- * All paths use the `/api` prefix which Next.js rewrites to the
- * FastAPI backend at http://localhost:8000 during development.
+ * JSON calls use `authFetch` (proxied through Next.js `/api` rewrites).
+ * SSE streaming and large file uploads go directly to `STREAM_BASE` with
+ * explicit Bearer token + 401 refresh handling to avoid proxy buffering/timeouts.
  */
 
 import { API_BASE, STREAM_BASE } from './constants';
+import { authFetch, ensureFreshToken, getStoredToken, tryRefreshWithStatus } from './auth';
 import type {
   ChatRequest,
   ChatResponse,
@@ -24,13 +26,39 @@ import type {
 
 // ── Helpers ──
 
-async function json<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+async function json<T>(url: string, init?: RequestInit, useAuth = true): Promise<T> {
+  const res = useAuth ? await authFetch(url, init) : await fetch(url, init);
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(body.detail || `API error ${res.status}`);
   }
   return res.json();
+}
+
+async function fetchDirectWithAuth(url: string, init: RequestInit): Promise<Response> {
+  await ensureFreshToken();
+  const headers = new Headers(init.headers);
+  const token = getStoredToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  let res = await fetch(url, { ...init, headers });
+  if (res.status === 401) {
+    const result = await tryRefreshWithStatus();
+    if (result === 'ok') {
+      const retryHeaders = new Headers(init.headers);
+      const newToken = getStoredToken();
+      if (newToken) {
+        retryHeaders.set('Authorization', `Bearer ${newToken}`);
+      }
+      res = await fetch(url, { ...init, headers: retryHeaders });
+    }
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(body.detail || `API error ${res.status}`);
+  }
+  return res;
 }
 
 // ── Chat (Step 1) ──
@@ -43,9 +71,6 @@ export async function chatGenerate(req: ChatRequest): Promise<ChatResponse> {
   });
 }
 
-// NOTE: chatStream is intentionally removed — use streamChat() instead.
-// It is the working SSE generator used by useChat.ts.
-
 /**
  * Initiate a streaming chat request and yield parsed SSE chunks.
  */
@@ -53,7 +78,7 @@ export async function* streamChat(
   req: ChatRequest,
   signal?: AbortSignal,
 ): AsyncGenerator<Record<string, unknown>> {
-  const res = await fetch(`${STREAM_BASE}/chat/stream`, {
+  const res = await fetchDirectWithAuth(`${STREAM_BASE}/chat/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
@@ -62,10 +87,10 @@ export async function* streamChat(
   yield* parseSSEStream(res);
 }
 
-// ── Health ──
+// ── Health (public endpoint for login & health checks) ──
 
 export async function getHealth(): Promise<HealthResponse> {
-  return json<HealthResponse>(`${API_BASE}/health`);
+  return json<HealthResponse>(`${API_BASE}/health`, undefined, false);
 }
 
 // ── Models ──
@@ -79,16 +104,11 @@ export async function getModels(): Promise<ModelsResponse> {
 export async function uploadDocument(file: File): Promise<DocumentUploadResponse> {
   const formData = new FormData();
   formData.append('file', file);
-  // Upload directly to backend to bypass Next.js dev proxy timeout (30s) for embeddings
   const uploadUrl = typeof window !== 'undefined' ? `${STREAM_BASE}/rag/upload` : `${API_BASE}/rag/upload`;
-  const res = await fetch(uploadUrl, {
+  const res = await fetchDirectWithAuth(uploadUrl, {
     method: 'POST',
     body: formData,
   });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(body.detail || `Upload failed: ${res.status}`);
-  }
   return res.json();
 }
 
@@ -104,7 +124,7 @@ export async function* streamRAGQuery(
   req: RAGQueryRequest,
   signal?: AbortSignal,
 ): AsyncGenerator<Record<string, unknown>> {
-  const res = await fetch(`${STREAM_BASE}/rag/query/stream`, {
+  const res = await fetchDirectWithAuth(`${STREAM_BASE}/rag/query/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
@@ -118,7 +138,7 @@ export async function listDocuments(): Promise<DocumentListResponse> {
 }
 
 export async function deleteDocument(docId: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/rag/documents/${docId}`, {
+  const res = await authFetch(`${API_BASE}/rag/documents/${encodeURIComponent(docId)}`, {
     method: 'DELETE',
   });
   if (!res.ok) {
@@ -136,14 +156,10 @@ export async function uploadAgentFile(file: File): Promise<AgentFileInfo> {
   const formData = new FormData();
   formData.append('file', file);
   const uploadUrl = typeof window !== 'undefined' ? `${STREAM_BASE}/agent/upload` : `${API_BASE}/agent/upload`;
-  const res = await fetch(uploadUrl, {
+  const res = await fetchDirectWithAuth(uploadUrl, {
     method: 'POST',
     body: formData,
   });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(body.detail || `Agent upload failed: ${res.status}`);
-  }
   const data = await res.json();
   return {
     filename: data.filename,
@@ -164,7 +180,7 @@ export async function* streamAgent(
   req: AgentRequest,
   signal?: AbortSignal,
 ): AsyncGenerator<Record<string, unknown>> {
-  const res = await fetch(`${STREAM_BASE}/agent/run/stream`, {
+  const res = await fetchDirectWithAuth(`${STREAM_BASE}/agent/run/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
@@ -179,10 +195,6 @@ export async function getAgentStatus(): Promise<AgentStatusResponse> {
 
 // ── SSE Stream Parser ──
 
-/**
- * Parse a fetch Response as an SSE stream and yield each parsed JSON data chunk.
- * Handles the `data: {...}` format from FastAPI's sse-starlette.
- */
 async function* parseSSEStream(
   response: Response,
 ): AsyncGenerator<Record<string, unknown>> {

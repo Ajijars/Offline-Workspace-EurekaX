@@ -7,7 +7,14 @@
 
 import { create } from 'zustand';
 import type { AuthUser } from '@/lib/auth';
-import { getStoredUser, getStoredToken, getStoredRefreshToken, tryRefresh, clearAuth } from '@/lib/auth';
+import {
+  decodeJWTPayload,
+  getStoredUser,
+  getStoredToken,
+  getStoredRefreshToken,
+  tryRefreshWithStatus,
+  clearAuth,
+} from '@/lib/auth';
 
 interface AuthState {
   user: AuthUser | null;
@@ -18,20 +25,6 @@ interface AuthState {
   setLoading: (loading: boolean) => void;
   hydrate: () => void;
   clear: () => void;
-}
-
-/**
- * Decode JWT payload without verification (client-side helper).
- */
-function decodeJWTPayload(token: string): Record<string, unknown> | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const payload = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'));
-    return JSON.parse(payload);
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -75,14 +68,14 @@ export const useAuthStore = create<AuthState>((set) => ({
       // Set authenticated with existing user while refreshing
       // (prevents flash of login page)
       set({ user, isAuthenticated: true, isLoading: false });
-      
-      // Fire-and-forget refresh — on failure, next authFetch will redirect
-      tryRefresh().then((success) => {
-        if (!success) {
+
+      // Only clear auth when the backend explicitly rejects the refresh token (401/403).
+      // Retain session on transient network/5xx errors so backend restarts don't log users out.
+      tryRefreshWithStatus().then((result) => {
+        if (result === 'rejected') {
           clearAuth();
           set({ user: null, isAuthenticated: false, isLoading: false });
-        } else {
-          // Refresh succeeded — update user from new token data
+        } else if (result === 'ok') {
           const newUser = getStoredUser();
           if (newUser) {
             set({ user: newUser, isAuthenticated: true });

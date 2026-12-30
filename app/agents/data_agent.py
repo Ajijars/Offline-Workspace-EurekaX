@@ -109,10 +109,13 @@ async def data_agent_node(state: AgentState) -> AgentState:
     use_databricks = _wants_databricks(query) or (
         not data_file and bool(settings.DATABRICKS_HOST and settings.DATABRICKS_TOKEN)
     )
+    meta = state.get("metadata") or {}
+    user_role = meta.get("user_role", "employee")
+    user_id = meta.get("user_id")
 
     try:
         if use_databricks and (settings.DATABRICKS_HOST or _wants_databricks(query)):
-            answer, step = await _run_databricks(query, step)
+            answer, step = await _run_databricks(query, step, user_role=user_role)
             if answer is not None:
                 return {
                     **state,
@@ -124,39 +127,50 @@ async def data_agent_node(state: AgentState) -> AgentState:
         if not data_file:
             # Fallback to querying the internal data catalog!
             from app.agents.catalog_tool import get_catalog_context, execute_catalog_query
-            
-            catalog_context = await get_catalog_context()
-            
+
+            catalog_context = await get_catalog_context(user_id=user_id, user_role=user_role)
+
             # Step 1: Generate SQL for the catalog
             sql_prompt = (
-                f"Convert the user's question into a SQLite SQL query against the internal catalog.\n\n"
+                f"Convert the user's question into a single read-only SELECT SQL query against the internal catalog.\n"
+                f"Return ONLY the SQL, no markdown or explanation.\n\n"
                 f"{catalog_context}\n\n"
                 f"User question: {query}\n\n"
                 f"SQL:"
             )
-            
+
             sql_res = await ollama_service.generate(prompt=sql_prompt, temperature=0.0)
             sql_query = _extract_sql(sql_res["response"])
-            
+
             step["result"] = f"Generated Catalog SQL: {sql_query}"
-            
-            # Step 2: Execute SQL
-            rows_json = await execute_catalog_query(sql_query)
-            
-            # Step 3: Interpret
+
+            # Step 2: Sanitize & execute SQL
+            rows_json = await execute_catalog_query(sql_query, user_role=user_role, user_id=user_id)
+
+            # Step 3: Interpret (spotlight untrusted SQL rows)
+            from app.security.guardrails import guardrails
+            wrapped_rows, sec_rule = guardrails.spotlight_context([rows_json[:4000]])
             answer_prompt = (
                 f"You are a data analyst. The user asked a question that was answered with SQL.\n\n"
+                f"{sec_rule}\n"
                 f"SQL executed: {sql_query}\n\n"
-                f"Rows (JSON): {rows_json}\n\n"
+                f"Rows (JSON): {wrapped_rows}\n\n"
                 f"User question: {query}\n\n"
                 f"Explain the results clearly.\n\n"
                 f"Answer:"
             )
-            
+
             final_res = await ollama_service.generate(prompt=answer_prompt, temperature=0.2)
             answer = final_res["response"]
-            
-            step["result"] += f" | Retrieved {len(json.loads(rows_json)) if rows_json.startswith('[') else 0} rows"
+
+            row_count = 0
+            try:
+                parsed = json.loads(rows_json)
+                if isinstance(parsed, list):
+                    row_count = len(parsed)
+            except (json.JSONDecodeError, TypeError):
+                pass
+            step["result"] += f" | Retrieved {row_count} rows"
             
             return {
                 **state,
@@ -165,7 +179,12 @@ async def data_agent_node(state: AgentState) -> AgentState:
                 "agent_steps": state.get("agent_steps", []) + [step],
             }
 
-        data_result = await analyze_data(data_file)
+        data_result = await analyze_data(
+            data_file,
+            workspace_dir=settings.WORKSPACE_DIR,
+            user_id=user_id,
+            user_role=user_role,
+        )
 
         if not data_result.get("success"):
             raise RuntimeError(data_result.get("error", "Unknown analysis error"))
@@ -175,14 +194,18 @@ async def data_agent_node(state: AgentState) -> AgentState:
             f"{data_result['rows']} rows × {len(data_result['columns'])} columns"
         )
 
+        from app.security.guardrails import guardrails
+        wrapped_sample, sec_rule = guardrails.spotlight_context([
+            json.dumps(data_result["sample"], indent=2, default=str)[:2000]
+        ])
         prompt = _DATA_PROMPT.format(
             filename=data_result["filename"],
             rows=data_result["rows"],
             columns=", ".join(data_result["columns"]),
-            dtypes=json.dumps(data_result["dtypes"], indent=2),
-            missing=json.dumps(data_result["missing_values"]),
-            stats=json.dumps(data_result["stats"], indent=2)[:3000],
-            sample=json.dumps(data_result["sample"], indent=2)[:2000],
+            dtypes=json.dumps(data_result["dtypes"], indent=2, default=str),
+            missing=json.dumps(data_result["missing_values"], default=str),
+            stats=json.dumps(data_result["stats"], indent=2, default=str)[:3000],
+            sample=f"{sec_rule}\n{wrapped_sample}",
             question=query,
         )
         result = await ollama_service.generate(prompt=prompt, temperature=0.2)
@@ -201,11 +224,13 @@ async def data_agent_node(state: AgentState) -> AgentState:
     }
 
 
-async def _run_databricks(query: str, step: dict) -> tuple[str | None, dict]:
+async def _run_databricks(query: str, step: dict, user_role: str = "employee") -> tuple[str | None, dict]:
     """
     Try Databricks. Returns (answer, step) if a query was attempted,
     or (None, step) to fall through to local files.
     """
+    from app.security.query_sanitizer import query_sanitizer
+
     sql_candidate = query.strip()
     if not re.match(r"(?is)^(select|with|show|describe)\b", sql_candidate):
         gen = await ollama_service.generate(
@@ -214,7 +239,13 @@ async def _run_databricks(query: str, step: dict) -> tuple[str | None, dict]:
         )
         sql_candidate = _extract_sql(gen["response"])
 
-    db_result = await query_databricks(sql_candidate)
+    check = query_sanitizer.sanitize_sql(sql_candidate, role=user_role)
+    if not check.is_safe:
+        step["action"] = "databricks_sql (blocked)"
+        step["result"] = f"Blocked: {check.blocked_reason}"
+        return f"Query blocked by security policy: {check.blocked_reason}", step
+
+    db_result = await query_databricks(sql_candidate, user_role=user_role)
     if not db_result.get("configured", True) and not db_result.get("success"):
         # Not configured — let caller try local files
         step["result"] = db_result.get("error", "Databricks not configured")

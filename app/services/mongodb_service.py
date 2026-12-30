@@ -5,7 +5,6 @@ Provides collection browsing, find/aggregate execution, and schema inference.
 Gracefully handles missing pymongo dependency.
 """
 
-import json
 import logging
 import time
 from typing import Any, Optional
@@ -31,9 +30,15 @@ class MongoDBService:
         return _MONGO_AVAILABLE
 
     def connect(self, connection_string: str) -> bool:
-        """Establish a MongoDB connection."""
+        """Establish a MongoDB connection, closing any prior client first."""
         if not _MONGO_AVAILABLE:
             return False
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
         try:
             self._client = MongoClient(connection_string, serverSelectionTimeoutMS=5000)
             self._client.admin.command("ping")
@@ -43,6 +48,20 @@ class MongoDBService:
             logger.error("[MongoDB] Connection failed: %s", e)
             self._client = None
             return False
+
+    @staticmethod
+    def _serialize(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {str(k): MongoDBService._serialize(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [MongoDBService._serialize(v) for v in value]
+        if hasattr(value, "isoformat"):
+            return value.isoformat()
+        if isinstance(value, (bytes, bytearray)):
+            return value.decode("utf-8", errors="replace")
+        if type(value).__name__ == "ObjectId":
+            return str(value)
+        return value
 
     def list_databases(self) -> list[str]:
         if not self._client:
@@ -99,10 +118,7 @@ class MongoDBService:
                 cursor = cursor.sort(sort)
             cursor = cursor.limit(limit)
 
-            docs = []
-            for doc in cursor:
-                doc["_id"] = str(doc["_id"])
-                docs.append(doc)
+            docs = [self._serialize(doc) for doc in cursor]
 
             elapsed_ms = int((time.monotonic() - start) * 1000)
             return {
@@ -126,11 +142,7 @@ class MongoDBService:
         try:
             coll = self._client[database][collection]
             cursor = coll.aggregate(pipeline)
-            docs = []
-            for doc in cursor:
-                if "_id" in doc:
-                    doc["_id"] = str(doc["_id"])
-                docs.append(doc)
+            docs = [self._serialize(doc) for doc in cursor]
 
             elapsed_ms = int((time.monotonic() - start) * 1000)
             return {

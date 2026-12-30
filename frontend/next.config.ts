@@ -1,6 +1,11 @@
 import type { NextConfig } from "next";
 
+const backendUrl = process.env.BACKEND_URL || "http://localhost:8000";
+
 const nextConfig: NextConfig = {
+  // Required by frontend/Dockerfile (COPY .next/standalone)
+  output: "standalone",
+
   /**
    * Proxy API + WebSocket requests to the FastAPI backend during development.
    * In production, configure a reverse proxy (nginx, etc.) instead.
@@ -8,12 +13,12 @@ const nextConfig: NextConfig = {
   async rewrites() {
     return [
       {
-        source: '/api/:path*',
-        destination: 'http://localhost:8000/api/:path*',
+        source: "/api/:path*",
+        destination: `${backendUrl}/api/:path*`,
       },
       {
-        source: '/ws/:path*',
-        destination: 'http://localhost:8000/ws/:path*',
+        source: "/ws/:path*",
+        destination: `${backendUrl}/ws/:path*`,
       },
     ];
   },
@@ -22,7 +27,7 @@ const nextConfig: NextConfig = {
   // Default is 30s which causes 504 errors for Ollama model loading.
   serverExternalPackages: [],
   experimental: {
-    proxyTimeout: 600_000,  // 10 minutes — matches backend Ollama read timeout
+    proxyTimeout: 600_000, // 10 minutes — matches backend Ollama read timeout
   },
 };
 

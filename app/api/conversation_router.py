@@ -12,9 +12,12 @@ Endpoints:
 """
 
 import logging
+import re
+from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,11 +44,16 @@ class UpdateConversationRequest(BaseModel):
 
 
 class AddMessageRequest(BaseModel):
-    role: str = Field(..., pattern="^(user|assistant|system)$")
-    content: str = Field(..., min_length=1)
-    mode: Optional[str] = None
-    model: Optional[str] = None
+    # Disallow client-supplied "system" role to prevent system-prompt injection via persisted history.
+    role: str = Field(..., pattern="^(user|assistant)$")
+    content: str = Field(..., min_length=1, max_length=100_000)
+    mode: Optional[str] = Field(default=None, pattern="^(chat|rag|agent)$")
+    model: Optional[str] = Field(default=None, max_length=200)
     metadata: Optional[dict] = None
+
+
+class ArchiveConversationRequest(BaseModel):
+    archived: bool = True
 
 
 # ── Endpoints ──
@@ -61,15 +69,21 @@ async def get_stats(
 
 @conversation_router.get("")
 async def list_conversations(
+    q: Optional[str] = None,
     include_archived: bool = False,
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=200),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """List conversations for the current user, newest first."""
-    convos = await conversation_service.list_for_user(
-        db, user.id, limit=limit, include_archived=include_archived
-    )
+    """List or search conversations for the current user, newest first."""
+    if q and q.strip():
+        convos = await conversation_service.search_for_user(
+            db, user.id, q, include_archived=include_archived, limit=limit
+        )
+    else:
+        convos = await conversation_service.list_for_user(
+            db, user.id, limit=limit, include_archived=include_archived
+        )
     return {"conversations": convos, "count": len(convos)}
 
 
@@ -136,6 +150,88 @@ async def delete_conversation(
 
     await conversation_service.delete(db, conversation_id)
     return {"deleted": True}
+
+
+@conversation_router.post("/{conversation_id}/archive")
+async def archive_conversation(
+    conversation_id: str,
+    body: Optional[ArchiveConversationRequest] = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Archive or restore a conversation (owner or admin only)."""
+    conv = await conversation_service.get(db, conversation_id)
+    if not conv:
+        raise HTTPException(404, "Conversation not found")
+    if conv["user_id"] != user.id and user.role != "admin":
+        raise HTTPException(403, "Not your conversation")
+
+    archived = body.archived if body is not None else True
+    ok = await conversation_service.archive(db, conversation_id, archived=archived)
+    if not ok:
+        raise HTTPException(404, "Conversation not found")
+    updated = await conversation_service.get(db, conversation_id)
+    return updated
+
+
+@conversation_router.get("/{conversation_id}/export")
+async def export_conversation(
+    conversation_id: str,
+    fmt: str = Query(default="json", pattern="^(json|markdown)$"),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Export a conversation transcript as JSON or Markdown (owner or admin only)."""
+    conv = await conversation_service.get(db, conversation_id)
+    if not conv:
+        raise HTTPException(404, "Conversation not found")
+    if conv["user_id"] != user.id and user.role != "admin":
+        raise HTTPException(403, "Not your conversation")
+
+    messages = await conversation_service.get_messages(db, conversation_id, limit=10_000)
+    exported_at = datetime.now(timezone.utc).isoformat()
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", conversation_id) or "conversation"
+
+    if fmt == "json":
+        payload = {
+            "conversation": conv,
+            "messages": messages,
+            "exported_at": exported_at,
+            "format": "json",
+        }
+        return JSONResponse(
+            content=payload,
+            headers={"Content-Disposition": f'attachment; filename="conversation-{safe_id}.json"'},
+        )
+
+    lines = [
+        f"# {conv['title']}",
+        "",
+        f"- **Conversation ID:** {conv['id']}",
+        f"- **Mode:** {conv['mode']}",
+        f"- **Model:** {conv.get('model') or 'default'}",
+        f"- **Archived:** {'Yes' if conv.get('is_archived') else 'No'}",
+        f"- **Exported:** {exported_at}",
+        f"- **Messages:** {len(messages)}",
+        "",
+        "---",
+        "",
+    ]
+    for msg in messages:
+        role_label = (msg.get("role") or "unknown").capitalize()
+        ts = msg.get("created_at") or ""
+        header = f"### {role_label} ({ts})" if ts else f"### {role_label}"
+        lines.append(header)
+        lines.append("")
+        lines.append(msg.get("content") or "")
+        lines.append("")
+
+    markdown_body = "\n".join(lines).rstrip() + "\n"
+    return PlainTextResponse(
+        content=markdown_body,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="conversation-{safe_id}.md"'},
+    )
 
 
 @conversation_router.post("/{conversation_id}/messages", status_code=201)

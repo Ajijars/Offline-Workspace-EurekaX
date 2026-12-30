@@ -23,7 +23,6 @@ from qdrant_client.models import (
     MatchValue,
     PointStruct,
     VectorParams,
-    ScrollRequest,
     SparseVectorParams,
     SparseIndexParams,
     SparseVector,
@@ -172,13 +171,87 @@ class VectorService:
         """Return collection statistics (vector count, etc.)."""
         try:
             info = self.client.get_collection(self.collection_name)
+            points = info.points_count or 0
+            # qdrant-client >= 1.10 reports vectors_count as None for unnamed/multi-vector collections
+            vectors = info.vectors_count if info.vectors_count is not None else points
             return {
-                "vectors_count": info.vectors_count,
-                "points_count": info.points_count,
+                "vectors_count": vectors,
+                "points_count": points,
                 "status": str(info.status),
             }
         except Exception:
-            return {"vectors_count": 0}
+            return {"vectors_count": 0, "points_count": 0, "status": "error"}
+
+    # ──────────────────────────────────────────────
+    # Access Control (Fail-Closed User / Role / Tenant)
+    # ──────────────────────────────────────────────
+
+    @staticmethod
+    def is_payload_accessible(
+        payload: Optional[dict],
+        *,
+        user_id: Optional[str] = None,
+        user_role: str = "employee",
+        tenant_id: str = "default",
+    ) -> bool:
+        """Defense-in-depth ACL check matching Qdrant Filter semantics."""
+        if user_role == "admin":
+            return True
+        if not user_id:
+            return False
+        if not payload:
+            return False
+        doc_tenant = payload.get("tenant_id")
+        if doc_tenant != tenant_id:
+            return False
+        if payload.get("owner_id") == user_id:
+            return True
+        if payload.get("visibility") == "shared":
+            return True
+        allowed_roles = payload.get("allowed_roles")
+        if isinstance(allowed_roles, list) and user_role in allowed_roles:
+            return True
+        return False
+
+    @staticmethod
+    def build_acl_filter(
+        *,
+        user_id: Optional[str] = None,
+        user_role: str = "employee",
+        doc_id: Optional[str] = None,
+        tenant_id: str = "default",
+    ) -> tuple[bool, Optional[Filter]]:
+        """
+        Build a Qdrant Filter enforcing user/role/tenant isolation at query time.
+
+        Returns:
+            (allowed_to_query, qdrant_filter)
+            If allowed_to_query is False, caller MUST fail closed and return empty results.
+        """
+        must_conditions: list = []
+        if doc_id:
+            must_conditions.append(
+                FieldCondition(key="doc_id", match=MatchValue(value=doc_id))
+            )
+
+        if user_role == "admin":
+            return True, (Filter(must=must_conditions) if must_conditions else None)
+
+        # Non-admin callers without a verified user_id fail closed
+        if not user_id:
+            return False, None
+
+        acl_should = [
+            FieldCondition(key="owner_id", match=MatchValue(value=user_id)),
+            FieldCondition(key="visibility", match=MatchValue(value="shared")),
+            FieldCondition(key="allowed_roles", match=MatchValue(value=user_role)),
+        ]
+        must_conditions.append(Filter(should=acl_should))
+        # Restrict non-admins to matching tenant_id (legacy points without owner_id won't pass acl_should anyway)
+        must_conditions.append(
+            FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id))
+        )
+        return True, Filter(must=must_conditions)
 
     # ──────────────────────────────────────────────
     # CRUD Operations
@@ -191,25 +264,30 @@ class VectorService:
         chunks: list[str],
         vectors: list[list[float]],
         sparse_vectors: Optional[list[dict]] = None,
-        metadata: Optional[dict] = None
+        metadata: Optional[dict] = None,
+        *,
+        owner_id: str = "",
+        visibility: str = "private",
+        allowed_roles: Optional[list[str]] = None,
+        tenant_id: str = "default",
     ) -> int:
         """
-        Store document chunks with their embeddings in Qdrant.
+        Store document chunks with embeddings and ACL metadata in Qdrant.
 
-        Args:
-            doc_id: Document identifier
-            chunks: List of text chunks
-            vectors: Corresponding embedding vectors
-            metadata: Document-level metadata (filename, etc.)
-
-        Returns:
-            Number of points inserted.
+        Legacy chunks without owner_id remain inaccessible to non-admin users (fail-closed)
+        while staying preserved for admin review/backfill.
         """
         if len(chunks) != len(vectors):
             raise ValueError("chunks and vectors must have the same length")
 
         if metadata is None:
             metadata = {}
+
+        if visibility not in ("private", "shared", "role"):
+            visibility = "private"
+        roles = list(allowed_roles) if allowed_roles is not None else (
+            ["admin", "employee"] if visibility == "shared" else ["admin"]
+        )
 
         can_use_sparse = self.supports_sparse()
 
@@ -236,6 +314,11 @@ class VectorService:
                         "file_type": metadata.get("file_type", ""),
                         "file_path": metadata.get("file_path", ""),
                         "total_chunks": len(chunks),
+                        "content_sha256": metadata.get("content_sha256") or metadata.get("sha256", ""),
+                        "owner_id": owner_id,
+                        "visibility": visibility,
+                        "allowed_roles": roles,
+                        "tenant_id": tenant_id,
                     }
                 )
             )
@@ -276,29 +359,26 @@ class VectorService:
         query_vector: list[float],
         sparse_query_vector: Optional[dict] = None,
         top_k: int = 5,
-        doc_id: Optional[str] = None
+        doc_id: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
+        user_role: str = "employee",
+        tenant_id: str = "default",
     ) -> list[dict]:
         """
-        Perform similarity search in the vector store.
+        Perform ACL-filtered similarity search in the vector store.
 
-        Args:
-            query_vector: The query embedding vector
-            top_k: Number of results to return
-            doc_id: Optional filter to search within a specific document
-
-        Returns:
-            List of dicts with 'chunk_text', 'score', 'filename', 'chunk_index'
+        Fails closed (returns []) if a non-admin caller has no user_id.
         """
-        search_filter = None
-        if doc_id:
-            search_filter = Filter(
-                must=[
-                    FieldCondition(
-                        key="doc_id",
-                        match=MatchValue(value=doc_id)
-                    )
-                ]
-            )
+        allowed, search_filter = self.build_acl_filter(
+            user_id=user_id,
+            user_role=user_role,
+            doc_id=doc_id,
+            tenant_id=tenant_id,
+        )
+        if not allowed:
+            logger.warning("[VectorService] Refusing unfiltered search for non-admin without user_id")
+            return []
 
         can_use_sparse = self.supports_sparse()
         has_sparse = (
@@ -358,8 +438,13 @@ class VectorService:
                 "filename": hit.payload.get("filename", ""),
                 "chunk_index": hit.payload.get("chunk_index", 0),
                 "doc_id": hit.payload.get("doc_id", ""),
+                "owner_id": hit.payload.get("owner_id", ""),
+                "visibility": hit.payload.get("visibility", "private"),
             }
             for hit in results
+            if self.is_payload_accessible(
+                hit.payload, user_id=user_id, user_role=user_role, tenant_id=tenant_id
+            )
         ]
 
     async def delete_document(self, doc_id: str) -> bool:
@@ -382,56 +467,249 @@ class VectorService:
             logger.error(f"Failed to delete document {doc_id}: {e}")
             return False
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=1, max=5))
-    async def get_document_chunks(self, doc_id: str) -> list[str]:
+    async def find_document_by_sha256(
+        self,
+        sha256: str,
+        *,
+        owner_id: str,
+        tenant_id: str = "default",
+    ) -> Optional[dict]:
         """
-        Retrieve all text chunks for a specific document from Qdrant.
-        Useful for document comparison and full-text extraction.
+        Look up an already-indexed document matching content_sha256 scoped strictly
+        to the SAME owner_id and tenant_id (never leaks cross-user or cross-tenant hashes).
         """
+        if not sha256 or not owner_id:
+            return None
         try:
-            chunks = []
+            records, _ = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=Filter(
+                    must=[
+                        FieldCondition(key="content_sha256", match=MatchValue(value=sha256)),
+                        FieldCondition(key="owner_id", match=MatchValue(value=owner_id)),
+                        FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id)),
+                    ]
+                ),
+                limit=1,
+                with_payload=True,
+                with_vectors=False,
+            )
+            if not records or not records[0].payload:
+                return None
+            p = records[0].payload
+            if (
+                p.get("content_sha256") != sha256
+                or p.get("owner_id") != owner_id
+                or p.get("tenant_id") != tenant_id
+            ):
+                return None
+            return {
+                "doc_id": p.get("doc_id", ""),
+                "filename": p.get("filename", ""),
+                "file_type": p.get("file_type", ""),
+                "file_path": p.get("file_path", ""),
+                "total_chunks": p.get("total_chunks", 0),
+                "content_sha256": p.get("content_sha256", ""),
+                "owner_id": p.get("owner_id", ""),
+                "tenant_id": p.get("tenant_id", tenant_id),
+            }
+        except Exception as e:
+            logger.warning(f"Failed SHA-256 dedup lookup: {e}")
+            return None
+
+    async def get_document_metadata(self, doc_id: str) -> Optional[dict]:
+        """Fetch metadata & ACL fields for a single document (first chunk)."""
+        try:
+            records, _ = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=Filter(
+                    must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+                ),
+                limit=1,
+                with_payload=True,
+                with_vectors=False,
+            )
+            if not records or not records[0].payload:
+                return None
+            p = records[0].payload
+            return {
+                "doc_id": p.get("doc_id", doc_id),
+                "filename": p.get("filename", ""),
+                "file_type": p.get("file_type", ""),
+                "file_path": p.get("file_path", ""),
+                "owner_id": p.get("owner_id", ""),
+                "visibility": p.get("visibility", "private"),
+                "allowed_roles": p.get("allowed_roles", []),
+                "tenant_id": p.get("tenant_id", "default"),
+            }
+        except Exception as e:
+            logger.error(f"Failed to fetch metadata for {doc_id}: {e}")
+            return None
+
+    async def update_document_acl(
+        self,
+        doc_id: str,
+        *,
+        visibility: str,
+        allowed_roles: Optional[list[str]] = None,
+    ) -> int:
+        """Update ACL payload fields on all chunks belonging to doc_id without re-embedding."""
+        if visibility not in ("private", "shared", "role"):
+            raise ValueError("visibility must be 'private', 'shared', or 'role'")
+        roles = list(allowed_roles) if allowed_roles is not None else (
+            ["admin", "employee"] if visibility == "shared" else ["admin"]
+        )
+        point_ids: list = []
+        offset = None
+        while True:
+            records, next_offset = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=Filter(
+                    must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+                ),
+                limit=100,
+                offset=offset,
+                with_payload=False,
+                with_vectors=False,
+            )
+            point_ids.extend([r.id for r in records])
+            if next_offset is None:
+                break
+            offset = next_offset
+        if point_ids:
+            for start in range(0, len(point_ids), 100):
+                self.client.set_payload(
+                    collection_name=self.collection_name,
+                    payload={"visibility": visibility, "allowed_roles": roles},
+                    points=point_ids[start:start + 100],
+                )
+        return len(point_ids)
+
+    async def backfill_legacy_acl(
+        self,
+        *,
+        owner_id: str,
+        visibility: str = "private",
+        allowed_roles: Optional[list[str]] = None,
+        tenant_id: str = "default",
+    ) -> int:
+        """Tag legacy Qdrant points missing owner_id without deleting or re-embedding vectors."""
+        if visibility not in ("private", "shared", "role"):
+            raise ValueError("visibility must be 'private', 'shared', or 'role'")
+        roles = list(allowed_roles) if allowed_roles is not None else (
+            ["admin", "employee"] if visibility == "shared" else ["admin"]
+        )
+        updated = 0
+        offset = None
+        while True:
+            records, next_offset = self.client.scroll(
+                collection_name=self.collection_name,
+                limit=100,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            legacy_ids = [
+                r.id for r in records
+                if not r.payload or not r.payload.get("owner_id")
+            ]
+            if legacy_ids:
+                self.client.set_payload(
+                    collection_name=self.collection_name,
+                    payload={
+                        "owner_id": owner_id,
+                        "visibility": visibility,
+                        "allowed_roles": roles,
+                        "tenant_id": tenant_id,
+                    },
+                    points=legacy_ids,
+                )
+                updated += len(legacy_ids)
+            if next_offset is None:
+                break
+            offset = next_offset
+        logger.info(f"[VectorService] Backfilled ACL metadata on {updated} legacy chunk(s)")
+        return updated
+
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=1, max=5))
+    async def get_document_chunks(
+        self,
+        doc_id: str,
+        *,
+        user_id: Optional[str] = None,
+        user_role: str = "employee",
+        tenant_id: str = "default",
+    ) -> list[str]:
+        """
+        Retrieve all ordered text chunks for a specific document (ACL-enforced).
+        """
+        allowed, scroll_filter = self.build_acl_filter(
+            user_id=user_id,
+            user_role=user_role,
+            doc_id=doc_id,
+            tenant_id=tenant_id,
+        )
+        if not allowed:
+            return []
+
+        try:
+            indexed_chunks: list[tuple[int, str]] = []
             offset = None
-            
+
             while True:
                 response = self.client.scroll(
                     collection_name=self.collection_name,
-                    scroll_filter=Filter(
-                        must=[
-                            FieldCondition(
-                                key="doc_id",
-                                match=MatchValue(value=doc_id),
-                            )
-                        ]
-                    ),
+                    scroll_filter=scroll_filter,
                     limit=100,
                     offset=offset,
                     with_payload=True,
                     with_vectors=False,
                 )
-                
+
                 records, next_page_offset = response
-                
+
                 for record in records:
-                    if record.payload and "chunk_text" in record.payload:
-                        chunks.append(record.payload["chunk_text"])
-                        
+                    if (
+                        record.payload
+                        and "chunk_text" in record.payload
+                        and self.is_payload_accessible(
+                            record.payload, user_id=user_id, user_role=user_role, tenant_id=tenant_id
+                        )
+                    ):
+                        idx = record.payload.get("chunk_index", 0)
+                        indexed_chunks.append((int(idx), record.payload["chunk_text"]))
+
                 if next_page_offset is None:
                     break
                 offset = next_page_offset
-                
-            logger.info(f"Retrieved {len(chunks)} chunks for document {doc_id}")
+
+            indexed_chunks.sort(key=lambda item: item[0])
+            chunks = [text for _, text in indexed_chunks]
+            logger.info(f"Retrieved {len(chunks)} ordered chunks for document {doc_id}")
             return chunks
             
         except Exception as e:
             logger.error(f"Error retrieving chunks for {doc_id} from Qdrant: {e}")
             return []
 
-    async def list_documents(self) -> list[dict]:
+    async def list_documents(
+        self,
+        *,
+        user_id: Optional[str] = None,
+        user_role: str = "employee",
+        tenant_id: str = "default",
+    ) -> list[dict]:
         """
-        List all unique documents in the collection.
-        
-        Scrolls through all points and groups by doc_id.
+        List unique documents accessible to the caller (fail-closed for non-admins without user_id).
         """
+        allowed, scroll_filter = self.build_acl_filter(
+            user_id=user_id,
+            user_role=user_role,
+            tenant_id=tenant_id,
+        )
+        if not allowed:
+            return []
+
         try:
             documents = {}
             offset = None
@@ -440,6 +718,7 @@ class VectorService:
             while True:
                 result = self.client.scroll(
                     collection_name=self.collection_name,
+                    scroll_filter=scroll_filter,
                     limit=batch_size,
                     offset=offset,
                     with_payload=True,
@@ -449,6 +728,10 @@ class VectorService:
                 points, next_offset = result
 
                 for point in points:
+                    if not self.is_payload_accessible(
+                        point.payload, user_id=user_id, user_role=user_role, tenant_id=tenant_id
+                    ):
+                        continue
                     doc_id = point.payload.get("doc_id", "")
                     if doc_id not in documents:
                         documents[doc_id] = {
@@ -456,6 +739,9 @@ class VectorService:
                             "filename": point.payload.get("filename", ""),
                             "file_type": point.payload.get("file_type", ""),
                             "file_path": point.payload.get("file_path", ""),
+                            "owner_id": point.payload.get("owner_id", ""),
+                            "visibility": point.payload.get("visibility", "private"),
+                            "allowed_roles": point.payload.get("allowed_roles", []),
                             "chunk_count": 0,
                         }
                     documents[doc_id]["chunk_count"] += 1
@@ -474,10 +760,12 @@ class VectorService:
         """Get collection statistics."""
         try:
             info = self.client.get_collection(self.collection_name)
+            points = info.points_count or 0
+            vectors = info.vectors_count if info.vectors_count is not None else points
             return {
                 "name": self.collection_name,
-                "points_count": info.points_count,
-                "vectors_count": info.vectors_count,
+                "points_count": points,
+                "vectors_count": vectors,
                 "status": info.status.value if info.status else "unknown",
                 "mode": self._mode,
             }

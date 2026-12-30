@@ -5,13 +5,14 @@
  * Employees only see datasets they have been granted access to.
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, Database, Search, Tag, Plus, GitBranch, Layers, Lock, Shield } from 'lucide-react';
 import AmbientBackground from '@/components/layout/AmbientBackground';
 import Sidebar from '@/components/layout/Sidebar';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { authFetch } from '@/lib/auth';
+import { pushToast } from '@/hooks/useToast';
 import { useAuthStore } from '@/stores/authStore';
 
 interface CatalogEntry {
@@ -33,11 +34,7 @@ export default function GovernancePage() {
   const [showAddSource, setShowAddSource] = useState(false);
   const [newSource, setNewSource] = useState({ name: '', source_type: 'sql', description: '' });
 
-  useEffect(() => {
-    loadData();
-  }, []);
-
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     try {
       const [srcRes, catRes] = await Promise.all([
         authFetch('/api/governance/sources').then(r => r.json()),
@@ -45,20 +42,39 @@ export default function GovernancePage() {
       ]);
       setSources(Array.isArray(srcRes) ? srcRes : []);
       setEntries(Array.isArray(catRes) ? catRes : []);
-    } catch {}
-  };
+    } catch {
+      pushToast({ type: 'error', title: 'Failed to load catalog' });
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void loadData(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadData]);
 
   const addSource = async () => {
+    if (!newSource.name.trim()) {
+      pushToast({ type: 'warning', title: 'Source name required' });
+      return;
+    }
     try {
-      await authFetch('/api/governance/sources', {
+      const res = await authFetch('/api/governance/sources', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newSource),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        pushToast({ type: 'error', title: 'Failed to create source', message: err.detail });
+        return;
+      }
       setShowAddSource(false);
       setNewSource({ name: '', source_type: 'sql', description: '' });
+      pushToast({ type: 'success', title: 'Data source created' });
       loadData();
-    } catch {}
+    } catch {
+      pushToast({ type: 'error', title: 'Network error', message: 'Could not reach backend' });
+    }
   };
 
   const filtered = entries.filter(e =>
@@ -123,8 +139,8 @@ export default function GovernancePage() {
                     <option value="sql">SQL Database</option>
                     <option value="mongodb">MongoDB</option>
                     <option value="csv">CSV Files</option>
-                    <option value="excel">Excel</option>
-                    <option value="image">Image Store</option>
+                    <option value="excel">Excel (metadata only)</option>
+                    <option value="image">Image Store (metadata only)</option>
                     <option value="databricks">Databricks</option>
                   </select>
                   <input placeholder="Description" value={newSource.description} onChange={e => setNewSource({...newSource, description: e.target.value})} />

@@ -18,7 +18,6 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
 
 from sqlalchemy import (
     Boolean,
@@ -26,7 +25,6 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
-    Integer,
     String,
     Text,
     select,
@@ -45,6 +43,15 @@ logger = logging.getLogger(__name__)
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _safe_json_loads(raw: str | None, default):
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return default
 
 
 def _uuid() -> str:
@@ -85,7 +92,7 @@ class KnowledgePackage(Base):
             "version": self.version,
             "author": self.author,
             "license": self.license,
-            "tags": json.loads(self.tags) if self.tags else [],
+            "tags": _safe_json_loads(self.tags, []),
             "schema_version": self.schema_version,
             "is_public": self.is_public,
             "created_by": self.created_by,
@@ -123,7 +130,7 @@ class KnowledgeNode(Base):
             "label": self.label,
             "description": self.description,
             "content": self.content,
-            "properties": json.loads(self.properties) if self.properties else {},
+            "properties": _safe_json_loads(self.properties, {}),
             "source_url": self.source_url,
             "confidence": self.confidence,
             "position_x": self.position_x,
@@ -159,7 +166,7 @@ class KnowledgeEdge(Base):
             "relationship_type": self.relationship_type,
             "label": self.label,
             "weight": self.weight,
-            "properties": json.loads(self.properties) if self.properties else {},
+            "properties": _safe_json_loads(self.properties, {}),
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
@@ -196,8 +203,13 @@ class OKFService:
 
     async def list_packages(
         self, db: AsyncSession, user_id: str | None = None, search: str = "",
+        is_admin: bool = False,
     ) -> list[dict]:
         stmt = select(KnowledgePackage).order_by(KnowledgePackage.updated_at.desc())
+        if not is_admin and user_id is not None:
+            stmt = stmt.where(
+                (KnowledgePackage.created_by == user_id) | (KnowledgePackage.is_public.is_(True))
+            )
         if search:
             stmt = stmt.where(
                 KnowledgePackage.name.ilike(f"%{search}%")
@@ -233,10 +245,13 @@ class OKFService:
         pkg = await self.get_package(db, package_id)
         if not pkg:
             return None
+        allowed = {"name", "description", "author", "license", "tags", "version", "is_public"}
         for key, value in kwargs.items():
+            if key not in allowed:
+                continue
             if key == "tags" and isinstance(value, list):
                 setattr(pkg, key, json.dumps(value))
-            elif hasattr(pkg, key):
+            else:
                 setattr(pkg, key, value)
         await db.commit()
         await db.refresh(pkg)
@@ -296,10 +311,13 @@ class OKFService:
         node = await self.get_node(db, node_id)
         if not node:
             return None
+        allowed = {"node_type", "label", "description", "content", "properties", "source_url", "confidence", "position_x", "position_y"}
         for key, value in kwargs.items():
+            if key not in allowed:
+                continue
             if key == "properties" and isinstance(value, dict):
                 setattr(node, key, json.dumps(value))
-            elif hasattr(node, key):
+            else:
                 setattr(node, key, value)
         await db.commit()
         await db.refresh(node)
@@ -479,21 +497,29 @@ class OKFService:
     async def enrich_with_ai(
         self, db: AsyncSession, package_id: str, llm_service
     ) -> dict:
-        """Use the LLM to suggest new nodes and relationships for a package."""
+        """Use the LLM to suggest new nodes and relationships (human-readable labels, spotlighted)."""
         nodes = await self.list_nodes(db, package_id)
         edges = await self.list_edges(db, package_id)
 
-        # Build a context summary
+        id_to_label = {n["id"]: n["label"] for n in nodes}
         node_labels = [n["label"] for n in nodes]
         edge_descs = [
-            f"{e['source_node_id']} --{e['relationship_type']}--> {e['target_node_id']}"
+            f"{id_to_label.get(e['source_node_id'], e['source_node_id'])} "
+            f"--{e['relationship_type']}--> "
+            f"{id_to_label.get(e['target_node_id'], e['target_node_id'])}"
             for e in edges
         ]
 
-        prompt = f"""Analyze this knowledge graph and suggest 3-5 new knowledge nodes and relationships that would enrich it.
+        from app.security.guardrails import guardrails
+        wrapped_ctx, security_rule = guardrails.spotlight_context([
+            f"Current nodes: {', '.join(node_labels[:20])}",
+            f"Current relationships: {'; '.join(edge_descs[:10])}",
+        ])
 
-Current nodes: {', '.join(node_labels[:20])}
-Current relationships: {'; '.join(edge_descs[:10])}
+        prompt = f"""Analyze this knowledge graph and suggest 3-5 new knowledge nodes and relationships that would enrich it.
+{security_rule}
+
+{wrapped_ctx}
 
 Respond in valid JSON format:
 {{
@@ -510,9 +536,7 @@ Respond in valid JSON format:
 
         try:
             response = await llm_service.generate(prompt, temperature=0.3)
-            # Parse JSON from response
             text = response.get("response", "")
-            # Try to extract JSON
             start = text.find("{")
             end = text.rfind("}") + 1
             if start >= 0 and end > start:
@@ -524,15 +548,32 @@ Respond in valid JSON format:
 
     # ── Statistics ──
 
-    async def get_stats(self, db: AsyncSession) -> dict:
-        """Get OKF system-wide statistics."""
-        pkg_count = await db.scalar(select(func.count(KnowledgePackage.id)))
-        node_count = await db.scalar(select(func.count(KnowledgeNode.id)))
-        edge_count = await db.scalar(select(func.count(KnowledgeEdge.id)))
+    async def get_stats(self, db: AsyncSession, *, user_id: str | None = None, is_admin: bool = False) -> dict:
+        """Get OKF statistics scoped to packages accessible by the caller."""
+        pkg_filter = None
+        if not is_admin and user_id is not None:
+            pkg_filter = (KnowledgePackage.created_by == user_id) | (KnowledgePackage.is_public.is_(True))
+
+        pkg_q = select(func.count(KnowledgePackage.id))
+        if pkg_filter is not None:
+            pkg_q = pkg_q.where(pkg_filter)
+        pkg_count = await db.scalar(pkg_q)
+
+        visible_pkg_ids = select(KnowledgePackage.id)
+        if pkg_filter is not None:
+            visible_pkg_ids = visible_pkg_ids.where(pkg_filter)
+
+        node_count = await db.scalar(
+            select(func.count(KnowledgeNode.id)).where(KnowledgeNode.package_id.in_(visible_pkg_ids))
+        )
+        edge_count = await db.scalar(
+            select(func.count(KnowledgeEdge.id)).where(KnowledgeEdge.package_id.in_(visible_pkg_ids))
+        )
 
         # Node type distribution
         type_result = await db.execute(
             select(KnowledgeNode.node_type, func.count(KnowledgeNode.id))
+            .where(KnowledgeNode.package_id.in_(visible_pkg_ids))
             .group_by(KnowledgeNode.node_type)
         )
         type_dist = {row[0]: row[1] for row in type_result.all()}
@@ -540,6 +581,7 @@ Respond in valid JSON format:
         # Relationship type distribution
         rel_result = await db.execute(
             select(KnowledgeEdge.relationship_type, func.count(KnowledgeEdge.id))
+            .where(KnowledgeEdge.package_id.in_(visible_pkg_ids))
             .group_by(KnowledgeEdge.relationship_type)
         )
         rel_dist = {row[0]: row[1] for row in rel_result.all()}

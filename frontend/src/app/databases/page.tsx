@@ -5,12 +5,12 @@
  * Admins can manage connections; all users can query.
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
   ArrowLeft, Database, HardDrive, Server, Play, RefreshCw,
   CheckCircle2, XCircle, Table2, ChevronRight, ChevronDown,
-  Search, Clock, Trash2, Copy, AlertTriangle, Loader2,
+  Search, Clock, Copy, AlertTriangle, Loader2,
   FolderOpen, Code, BarChart3, Sparkles,
 } from 'lucide-react';
 import AmbientBackground from '@/components/layout/AmbientBackground';
@@ -20,6 +20,7 @@ import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import { authFetch } from '@/lib/auth';
 import { STREAM_BASE } from '@/lib/constants';
+import { pushToast } from '@/hooks/useToast';
 
 type Tab = 'mongodb' | 'sql';
 
@@ -73,14 +74,15 @@ export default function DatabasesPage() {
   const [mongoRunning, setMongoRunning] = useState(false);
 
   // SQL state
-  const [sqlQuery, setSqlQuery] = useState('SELECT name FROM sqlite_master WHERE type=\'table\';');
+  const [sqlQuery, setSqlQuery] = useState('SELECT 1 AS ok;');
   const [sqlSource, setSqlSource] = useState('local');
   const [sqlResult, setSqlResult] = useState<QueryResult | null>(null);
   const [sqlRunning, setSqlRunning] = useState(false);
   const [sqlHistory, setSqlHistory] = useState<HistoryEntry[]>([]);
   const [sqlTables, setSqlTables] = useState<string[]>([]);
   const [sqlSelectedTable, setSqlSelectedTable] = useState('');
-  const [sqlSchema, setSqlSchema] = useState<any[]>([]);
+  const [sqlSchema, setSqlSchema] = useState<{ name: string; type: string }[]>([]);
+  const [sqlStatus, setSqlStatus] = useState<'unknown' | 'connected' | 'error'>('unknown');
   const [showHistory, setShowHistory] = useState(false);
   const [aiPrompt, setAiPrompt] = useState('');
   const [generatingSql, setGeneratingSql] = useState(false);
@@ -89,43 +91,99 @@ export default function DatabasesPage() {
   // Error
   const [error, setError] = useState('');
 
-  useEffect(() => {
-    checkMongoStatus();
-    loadSqlHistory();
-    loadSources();
-  }, []);
+  // ── Data Loading (hoisted via useCallback before effects) ──
 
-  useEffect(() => {
-    if (activeTab === 'sql' && sqlSource) {
-      loadSqlTables();
-    }
-  }, [activeTab, sqlSource]);
-
-  const loadSources = async () => {
+  const loadSources = useCallback(async () => {
     try {
       const res = await authFetch('/api/governance/sources');
-      const data = await res.json();
+      const data: unknown = await res.json();
       if (res.ok && Array.isArray(data)) {
-        const sqlSources = data.filter((s: any) => s.source_type === 'sql' || s.source_type === 'csv');
-        setSources([{ id: 'local', name: 'Local SQLite (Default)' }, ...sqlSources.map((s: any) => ({ id: s.id, name: s.name }))]);
+        const rows = data as Array<{ id: string; name: string; source_type: string }>;
+        const sqlSources = rows.filter((s) => s.source_type === 'sql' || s.source_type === 'csv');
+        setSources([{ id: 'local', name: 'Local SQLite (Default)' }, ...sqlSources.map((s) => ({ id: s.id, name: s.name }))]);
       }
     } catch (e) {
       console.error(e);
     }
-  };
+  }, []);
 
-  // ── MongoDB Functions ──
+  const loadMongoDatabases = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/db/mongodb/databases');
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to list MongoDB databases' });
+        return;
+      }
+      const data = await res.json();
+      setMongoDatabases(data.databases || []);
+    } catch {
+      pushToast({ type: 'error', title: 'Network error listing MongoDB databases' });
+    }
+  }, []);
 
-  const checkMongoStatus = async () => {
+  const checkMongoStatus = useCallback(async () => {
     try {
       const res = await authFetch('/api/db/mongodb/status');
+      if (!res.ok) return;
       const data = await res.json();
-      setMongoConnected(data.connected);
+      setMongoConnected(Boolean(data.connected));
       if (data.connected) {
         loadMongoDatabases();
       }
-    } catch {}
-  };
+    } catch {
+      setMongoConnected(false);
+    }
+  }, [loadMongoDatabases]);
+
+  const loadSqlHistory = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/db/sql/history?limit=20');
+      if (!res.ok) return;
+      const data = await res.json();
+      setSqlHistory(data.history || []);
+    } catch {
+      pushToast({ type: 'warning', title: 'Could not load SQL history' });
+    }
+  }, []);
+
+  const loadSqlTables = useCallback(async () => {
+    try {
+      const res = await authFetch(`/api/query/schema?source_id=${encodeURIComponent(sqlSource)}`);
+      const data = await res.json();
+      if (res.ok && data.schema) {
+        setSqlTables(data.schema.map((t: { table_name: string }) => t.table_name));
+        setSqlSchema([]);
+        setSqlSelectedTable('');
+        setSqlStatus('connected');
+      } else {
+        setSqlTables([]);
+        setSqlSchema([]);
+        setSqlStatus('error');
+      }
+    } catch {
+      setSqlTables([]);
+      setSqlStatus('error');
+    }
+  }, [sqlSource]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void checkMongoStatus();
+      void loadSqlHistory();
+      void loadSources();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [checkMongoStatus, loadSqlHistory, loadSources]);
+
+  useEffect(() => {
+    if (activeTab !== 'sql' || !sqlSource) return;
+    const timer = window.setTimeout(() => {
+      void loadSqlTables();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [activeTab, sqlSource, loadSqlTables]);
+
+  // ── MongoDB Functions ──
 
   const connectMongo = async () => {
     setMongoConnecting(true);
@@ -143,18 +201,10 @@ export default function DatabasesPage() {
       } else {
         setError(data.detail || 'Failed to connect');
       }
-    } catch (e: any) {
-      setError(e.message || 'Connection failed');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Connection failed');
     }
     setMongoConnecting(false);
-  };
-
-  const loadMongoDatabases = async () => {
-    try {
-      const res = await authFetch('/api/db/mongodb/databases');
-      const data = await res.json();
-      setMongoDatabases(data.databases || []);
-    } catch {}
   };
 
   const selectMongoDb = async (db: string) => {
@@ -164,9 +214,15 @@ export default function DatabasesPage() {
     setMongoResult(null);
     try {
       const res = await authFetch(`/api/db/mongodb/collections?database=${encodeURIComponent(db)}`);
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to list collections' });
+        return;
+      }
       const data = await res.json();
       setMongoCollections(data.collections || []);
-    } catch {}
+    } catch {
+      pushToast({ type: 'error', title: 'Network error listing collections' });
+    }
   };
 
   const selectMongoColl = async (coll: string) => {
@@ -176,9 +232,15 @@ export default function DatabasesPage() {
       const res = await authFetch(
         `/api/db/mongodb/schema?database=${encodeURIComponent(mongoSelectedDb)}&collection=${encodeURIComponent(coll)}`
       );
+      if (!res.ok) {
+        pushToast({ type: 'error', title: 'Failed to inspect collection schema' });
+        return;
+      }
       const data = await res.json();
       setMongoSchema(data.fields || []);
-    } catch {}
+    } catch {
+      pushToast({ type: 'error', title: 'Network error inspecting collection schema' });
+    }
   };
 
   const runMongoQuery = async () => {
@@ -200,50 +262,30 @@ export default function DatabasesPage() {
       });
       const data = await res.json();
       setMongoResult(data);
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'MongoDB query failed');
     }
     setMongoRunning(false);
   };
 
   // ── SQL Functions ──
 
-  const loadSqlTables = async () => {
-    try {
-      // Instead of hardcoded SHOW TABLES, we fetch the unified schema from the backend
-      const res = await authFetch(`/api/query/schema?source_id=${sqlSource}`);
-      const data = await res.json();
-      if (res.ok && data.schema) {
-        setSqlTables(data.schema.map((t: any) => t.table_name));
-        setSqlSchema([]); // Reset columns view on source change
-        setSqlSelectedTable('');
-      } else {
-        setSqlTables([]);
-        setSqlSchema([]);
-      }
-    } catch {
-      setSqlTables([]);
-    }
-  };
-
   const selectSqlTable = async (table: string) => {
     setSqlSelectedTable(table);
-    // Since loadSqlTables fetched the full schema into sqlSchema, we can just find it
-    // Wait, sqlSchema currently holds the active table's columns in the old logic.
-    // Let's just find the table in our stored full schema (which we temporarily put in sqlSchema)
-    // Actually, to avoid breaking state, let's just do another fetch or use the data.
     try {
-      const res = await authFetch(`/api/query/schema?source_id=${sqlSource}`);
+      const res = await authFetch(`/api/query/schema?source_id=${encodeURIComponent(sqlSource)}`);
       const data = await res.json();
       if (res.ok && data.schema) {
-        const found = data.schema.find((t: any) => t.table_name === table);
+        const found = data.schema.find((t: { table_name: string; columns: { name: string; type: string }[] }) => t.table_name === table);
         if (found) {
-          setSqlSchema(found.columns.map((c: any) => ({ name: c.name, type: c.type })));
+          setSqlSchema(found.columns.map((c: { name: string; type: string }) => ({ name: c.name, type: c.type })));
         } else {
           setSqlSchema([]);
         }
       }
-    } catch {}
+    } catch {
+      pushToast({ type: 'error', title: 'Failed to inspect table schema' });
+    }
   };
 
   const runSqlQuery = async () => {
@@ -270,28 +312,19 @@ export default function DatabasesPage() {
         setSqlResult(data);
         loadSqlHistory();
       }
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'SQL query failed');
     }
     setSqlRunning(false);
-  };
-
-  const loadSqlHistory = async () => {
-    try {
-      const res = await authFetch('/api/db/sql/history?limit=20');
-      const data = await res.json();
-      setSqlHistory(data.history || []);
-    } catch {}
   };
 
   const generateSql = async () => {
     if (!aiPrompt.trim()) return;
     setGeneratingSql(true);
     try {
-      // In databases page, we just pass the table names and current schema as context
-      const schemaContext = sqlSelectedTable 
-        ? [{ table: sqlSelectedTable, columns: sqlSchema }]
-        : sqlTables.map(t => ({ table: t }));
+      const schemaContext = sqlSelectedTable
+        ? `${sqlSelectedTable} (${sqlSchema.map((c) => `${c.name}: ${c.type}`).join(', ')})`
+        : sqlTables.join(', ');
 
       const payload = JSON.stringify({ question: aiPrompt, schema_context: schemaContext, model: currentModel });
       const reqHeaders = { 'Content-Type': 'application/json' };
@@ -333,10 +366,6 @@ export default function DatabasesPage() {
       setError(`Local server connection failed. Please ensure the local backend server is running on port 8000. (Note: No internet connection is needed — EurekaX operates 100% locally). Details: ${err instanceof Error ? err.message : 'Unknown error'}`);
     }
     setGeneratingSql(false);
-  };
-
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
   };
 
   return (
@@ -383,7 +412,7 @@ export default function DatabasesPage() {
               >
                 <BarChart3 size={16} />
                 SQL
-                <span className="db-tab-dot connected" />
+                <span className={`db-tab-dot ${sqlStatus === 'connected' ? 'connected' : 'disconnected'}`} />
               </button>
             </div>
 
@@ -606,10 +635,16 @@ export default function DatabasesPage() {
                         </div>
                         <div className="landing-db-name">
                           <span>{sources.find(s => s.id === sqlSource)?.name || 'Data Source'}</span>
-                          <span className="landing-db-type">{sqlSource === 'local' ? 'data/eurekax.db — Always available' : 'Data Catalog Source'}</span>
+                          <span className="landing-db-type">{sqlSource === 'local' ? 'data/eurekax.db (read-only/governed)' : 'Data Catalog Source'}</span>
                         </div>
-                        <span className="landing-db-badge connected">
-                          <CheckCircle2 size={12} /> Connected
+                        <span className={`landing-db-badge ${sqlStatus === 'connected' ? 'connected' : 'disconnected'}`}>
+                          {sqlStatus === 'connected' ? (
+                            <><CheckCircle2 size={12} /> Connected</>
+                          ) : sqlStatus === 'error' ? (
+                            <><XCircle size={12} /> Unavailable</>
+                          ) : (
+                            <><Clock size={12} /> Checking...</>
+                          )}
                         </span>
                       </div>
                     </div>

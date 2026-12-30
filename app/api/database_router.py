@@ -142,9 +142,24 @@ async def mongodb_query(
     body: MongoQueryRequest,
     user: User = Depends(get_current_user),
 ):
-    """Execute a find query on a MongoDB collection."""
+    """Execute a sanitized find query on a MongoDB collection."""
+    import json
+    from app.security.anomaly_detector import anomaly_detector
+    from app.security.query_sanitizer import query_sanitizer
     from app.services.mongodb_service import mongodb_service
-    result = mongodb_service.execute_find(
+
+    allowed, reason = anomaly_detector.check_rate_limit(user.id)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=reason)
+
+    check = query_sanitizer.sanitize_mongodb(
+        json.dumps({"filter": body.filter, "projection": body.projection, "sort": body.sort}),
+        role=user.role,
+    )
+    if not check.is_safe:
+        raise HTTPException(status_code=403, detail=check.blocked_reason)
+
+    return mongodb_service.execute_find(
         database=body.database,
         collection=body.collection,
         filter_doc=body.filter,
@@ -152,7 +167,6 @@ async def mongodb_query(
         sort=body.sort,
         limit=body.limit,
     )
-    return result
 
 
 @database_router.post("/mongodb/aggregate")
@@ -160,14 +174,25 @@ async def mongodb_aggregate(
     body: MongoAggregateRequest,
     user: User = Depends(get_current_user),
 ):
-    """Execute an aggregation pipeline on a MongoDB collection."""
+    """Execute a sanitized aggregation pipeline on a MongoDB collection."""
+    import json
+    from app.security.anomaly_detector import anomaly_detector
+    from app.security.query_sanitizer import query_sanitizer
     from app.services.mongodb_service import mongodb_service
-    result = mongodb_service.execute_aggregate(
+
+    allowed, reason = anomaly_detector.check_rate_limit(user.id)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=reason)
+
+    check = query_sanitizer.sanitize_mongodb(json.dumps(body.pipeline), role=user.role)
+    if not check.is_safe:
+        raise HTTPException(status_code=403, detail=check.blocked_reason)
+
+    return mongodb_service.execute_aggregate(
         database=body.database,
         collection=body.collection,
         pipeline=body.pipeline,
     )
-    return result
 
 
 # ── SQL Endpoints ──
@@ -178,8 +203,62 @@ async def sql_execute(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Execute a SQL query."""
+    """Execute a SQL query with rate limiting, sanitization, RBAC, PII scan, and audit logging."""
+    import json
+    import re
+    from sqlalchemy import select
+    from app.db.models import Permission
+    from app.security.anomaly_detector import anomaly_detector
+    from app.security.guardrails import guardrails
+    from app.security.query_sanitizer import query_sanitizer
+    from app.services.audit_service import audit_service
+    from app.services.catalog_service import catalog_service
     from app.services.sql_service import sql_service
+
+    if body.connection_string and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only admins may supply custom connection strings")
+
+    allowed, reason = anomaly_detector.check_rate_limit(user.id)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=reason)
+
+    sanitize = query_sanitizer.sanitize_sql(body.sql, role=user.role)
+    if not sanitize.is_safe:
+        await audit_service.log(
+            db, user_id=user.id, action="blocked_query", resource_type="sql",
+            details={"reason": sanitize.blocked_reason, "sql": body.sql[:500]},
+        )
+        raise HTTPException(status_code=403, detail=sanitize.blocked_reason)
+
+    internal_chk = query_sanitizer.check_internal_tables(body.sql, role=user.role)
+    if not internal_chk.is_safe:
+        await audit_service.log(
+            db, user_id=user.id, action="blocked_query", resource_type="sql",
+            details={"reason": internal_chk.blocked_reason},
+        )
+        raise HTTPException(status_code=403, detail=internal_chk.blocked_reason)
+
+    if user.role != "admin":
+        all_entries = await catalog_service.list_entries(db)
+        perm_res = await db.execute(
+            select(Permission.resource_id).where(
+                Permission.user_id == user.id,
+                Permission.resource_type == "catalog_entry",
+            )
+        )
+        permitted_ids = {int(r[0]) for r in perm_res.all()}
+        for entry in all_entries:
+            if entry["id"] not in permitted_ids:
+                if re.search(rf"\b{re.escape(entry['table_name'])}\b", body.sql, re.IGNORECASE):
+                    await audit_service.log(
+                        db, user_id=user.id, action="blocked_query", resource_type="sql",
+                        details={"reason": "unauthorized_dataset", "table": entry["table_name"]},
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Access denied: You do not have permission to query dataset '{entry['table_name']}'",
+                    )
+
     result = await sql_service.execute(
         db,
         sql=body.sql,
@@ -187,7 +266,24 @@ async def sql_execute(
         connection_string=body.connection_string,
         user_id=user.id,
         max_rows=body.max_rows,
+        user_role=user.role,
+        enforce_read_only=(user.role != "admin"),
     )
+
+    await audit_service.log(
+        db, user_id=user.id, action="sql_query", resource_type="sql",
+        details={"source": body.source_name, "rows": result.get("row_count", 0)},
+    )
+
+    if result.get("rows"):
+        rows_str = json.dumps(result["rows"], default=str)
+        scan_res = guardrails.scan_output(rows_str, role=user.role)
+        if not scan_res.is_safe:
+            try:
+                result["rows"] = json.loads(scan_res.sanitized_text or rows_str)
+            except json.JSONDecodeError:
+                result["rows"] = [{"error": "Output redacted due to PII violations."}]
+
     return result
 
 
@@ -199,7 +295,8 @@ async def sql_history(
 ):
     """Get SQL query history for the current user."""
     from app.services.sql_service import sql_service
-    history = await sql_service.get_history(db, user_id=user.id, limit=limit)
+    safe_limit = max(1, min(int(limit or 50), 200))
+    history = await sql_service.get_history(db, user_id=user.id, limit=safe_limit)
     return {"history": history}
 
 

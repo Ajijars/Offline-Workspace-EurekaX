@@ -29,12 +29,27 @@ import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { getModels } from '@/lib/api';
 import { logout } from '@/lib/auth';
-import { useDocuments } from '@/hooks/useDocuments';
 import type { ModelInfo } from '@/lib/types';
-import DocumentUpload from '@/components/rag/DocumentUpload';
-import DocumentList from '@/components/rag/DocumentList';
 
 import ThemeToggle from '@/components/layout/ThemeToggle';
+
+function StatusDot({ status }: { status: 'healthy' | 'unhealthy' | 'checking' }) {
+  return (
+    <span
+      className={`status-item-dot ${
+        status === 'healthy' ? 'dot-green' : status === 'checking' ? 'dot-checking' : 'dot-red'
+      }`}
+    />
+  );
+}
+
+function StatusBadge({ status }: { status: 'healthy' | 'unhealthy' | 'checking' }) {
+  return (
+    <span className={`status-item-badge ${status}`}>
+      {status === 'healthy' ? 'Healthy' : status === 'checking' ? 'Checking...' : 'Unreachable'}
+    </span>
+  );
+}
 
 export default function Sidebar() {
   const mode = useAppStore((s) => s.mode);
@@ -44,7 +59,7 @@ export default function Sidebar() {
 
   const handleModeChange = (newMode: 'chat' | 'rag' | 'agent') => {
     setMode(newMode);
-    if (pathname !== '/') {
+    if (pathname !== '/chat') {
       router.push('/chat');
     }
   };
@@ -58,7 +73,6 @@ export default function Sidebar() {
 
   const user = useAuthStore((s) => s.user);
 
-  const { documents, uploading, uploadProgress, upload, remove } = useDocuments();
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [isMobile, setIsMobile] = useState(false);
 
@@ -71,7 +85,7 @@ export default function Sidebar() {
           const storeModel = useAppStore.getState().currentModel;
           // Only set to default if we don't have a model selected yet
           // or if the currently selected model isn't in the fetched list
-          const hasCurrentModel = data.models?.some((m: any) => m.name === storeModel);
+          const hasCurrentModel = data.models?.some((m: ModelInfo) => m.name === storeModel);
           if (data.default_model && (!storeModel || !hasCurrentModel)) {
             useAppStore.getState().setCurrentModel(data.default_model);
           }
@@ -100,20 +114,6 @@ export default function Sidebar() {
   ]
     .filter(Boolean)
     .join(' ');
-
-  const StatusDot = ({ status }: { status: 'healthy' | 'unhealthy' | 'checking' }) => (
-    <span
-      className={`status-item-dot ${
-        status === 'healthy' ? 'dot-green' : status === 'checking' ? 'dot-checking' : 'dot-red'
-      }`}
-    />
-  );
-
-  const StatusBadge = ({ status }: { status: 'healthy' | 'unhealthy' | 'checking' }) => (
-    <span className={`status-item-badge ${status}`}>
-      {status === 'healthy' ? 'Healthy' : status === 'checking' ? 'Checking...' : 'Unreachable'}
-    </span>
-  );
 
   return (
     <aside className={sidebarClass}>

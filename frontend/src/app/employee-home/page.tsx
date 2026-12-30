@@ -5,10 +5,10 @@
  * Shows personalized greeting, quick access tiles, and permitted datasets.
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
-  MessageSquare, FileText, Database, Layers, ArrowRight,
+  MessageSquare, Database, Layers, ArrowRight,
   Sparkles, Zap, Brain, BookOpen, FolderOpen, Search,
   CheckCircle2, Lock, Table2, HardDrive,
 } from 'lucide-react';
@@ -16,7 +16,9 @@ import AmbientBackground from '@/components/layout/AmbientBackground';
 import Sidebar from '@/components/layout/Sidebar';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { useAuthStore } from '@/stores/authStore';
+import { useAppStore } from '@/stores/appStore';
 import { authFetch } from '@/lib/auth';
+import { pushToast } from '@/hooks/useToast';
 
 interface CatalogEntry {
   id: number;
@@ -33,38 +35,49 @@ interface DbStatus {
 
 export default function EmployeeHomePage() {
   const user = useAuthStore((s) => s.user);
+  const setMode = useAppStore((s) => s.setMode);
   const [permittedDatasets, setPermittedDatasets] = useState<CatalogEntry[]>([]);
   const [dbStatus, setDbStatus] = useState<DbStatus | null>(null);
   const [greeting, setGreeting] = useState('');
 
-  useEffect(() => {
-    const hour = new Date().getHours();
-    if (hour < 12) setGreeting('Good morning');
-    else if (hour < 17) setGreeting('Good afternoon');
-    else setGreeting('Good evening');
-
-    loadData();
-  }, []);
-
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     // Load permitted datasets
     try {
       const res = await authFetch('/api/governance/catalog');
-      const data = await res.json();
-      if (Array.isArray(data)) setPermittedDatasets(data);
-    } catch {}
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) setPermittedDatasets(data);
+      }
+    } catch {
+      pushToast({ type: 'warning', title: 'Could not load available datasets' });
+    }
 
     // Load DB status
     try {
       const res = await authFetch('/api/db/status');
-      const data = await res.json();
-      setDbStatus(data);
-    } catch {}
-  };
+      if (res.ok) setDbStatus(await res.json());
+    } catch {
+      pushToast({ type: 'warning', title: 'Could not check database status' });
+    }
+  }, []);
 
-  const quickAccess = [
-    { href: '/chat', icon: MessageSquare, label: 'AI Chat', desc: 'Ask questions to the AI assistant', color: '#a78bfa', gradient: 'linear-gradient(135deg, rgba(124,58,237,0.12), rgba(167,139,250,0.08))' },
-    { href: '/chat', icon: Brain, label: 'RAG Documents', desc: 'Upload & query documents', color: '#f472b6', gradient: 'linear-gradient(135deg, rgba(236,72,153,0.12), rgba(244,114,182,0.08))' },
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const hour = new Date().getHours();
+      if (hour < 12) setGreeting('Good morning');
+      else if (hour < 17) setGreeting('Good afternoon');
+      else setGreeting('Good evening');
+      void loadData();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadData]);
+
+  const quickAccess: Array<{
+    href: string; icon: typeof MessageSquare; label: string; desc: string;
+    color: string; gradient: string; mode?: 'chat' | 'rag';
+  }> = [
+    { href: '/chat', mode: 'chat', icon: MessageSquare, label: 'AI Chat', desc: 'Ask questions to the AI assistant', color: '#a78bfa', gradient: 'linear-gradient(135deg, rgba(124,58,237,0.12), rgba(167,139,250,0.08))' },
+    { href: '/chat', mode: 'rag', icon: Brain, label: 'RAG Documents', desc: 'Upload & query documents', color: '#f472b6', gradient: 'linear-gradient(135deg, rgba(236,72,153,0.12), rgba(244,114,182,0.08))' },
     { href: '/sql-editor', icon: Database, label: 'SQL Editor', desc: 'Query permitted datasets', color: '#38bdf8', gradient: 'linear-gradient(135deg, rgba(14,165,233,0.12), rgba(56,189,248,0.08))' },
     { href: '/workspace', icon: BookOpen, label: 'Notebooks', desc: 'Code notebooks & analysis', color: '#34d399', gradient: 'linear-gradient(135deg, rgba(16,185,129,0.12), rgba(52,211,153,0.08))' },
     { href: '/governance', icon: Layers, label: 'Data Catalog', desc: 'Browse available datasets', color: '#fbbf24', gradient: 'linear-gradient(135deg, rgba(245,158,11,0.12), rgba(251,191,36,0.08))' },
@@ -109,7 +122,12 @@ export default function EmployeeHomePage() {
               </h2>
               <div className="landing-tiles-grid">
                 {quickAccess.map((tile) => (
-                  <Link key={tile.label} href={tile.href} className="landing-tile">
+                  <Link
+                    key={tile.label}
+                    href={tile.href}
+                    className="landing-tile"
+                    onClick={() => { if (tile.mode) setMode(tile.mode); }}
+                  >
                     <div className="landing-tile-bg" style={{ background: tile.gradient }} />
                     <div className="landing-tile-icon" style={{ color: tile.color }}>
                       <tile.icon size={28} />

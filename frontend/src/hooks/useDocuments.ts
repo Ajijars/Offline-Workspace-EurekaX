@@ -7,8 +7,9 @@
 
 'use client';
 
-import { useEffect, useCallback, useState } from 'react';
+import { useEffect, useCallback, useRef, useState } from 'react';
 import { useAppStore } from '@/stores/appStore';
+import { pushToast } from '@/hooks/useToast';
 import {
   listDocuments,
   uploadDocument,
@@ -20,13 +21,33 @@ export function useDocuments() {
   const setDocuments = useAppStore((s) => s.setDocuments);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState('');
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
+    };
+  }, []);
+
+  const scheduleReset = useCallback((delayMs: number) => {
+    if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
+    resetTimerRef.current = setTimeout(() => {
+      setUploading(false);
+      setUploadProgress('');
+      resetTimerRef.current = null;
+    }, delayMs);
+  }, []);
 
   const loadDocuments = useCallback(async () => {
     try {
       const data = await listDocuments();
       setDocuments(data.documents || []);
     } catch (err) {
-      console.error('Failed to load documents:', err);
+      pushToast({
+        type: 'error',
+        title: 'Failed to load documents',
+        message: err instanceof Error ? err.message : undefined,
+      });
     }
   }, [setDocuments]);
 
@@ -35,29 +56,22 @@ export function useDocuments() {
       setUploading(true);
       setUploadProgress(`Uploading ${file.name}...`);
       try {
-        setUploadProgress('Processing & extracting text...');
         const result = await uploadDocument(file);
         setUploadProgress(
           `✓ ${file.name} indexed (${result.chunk_count} chunks)`,
         );
         await loadDocuments();
-        // Clear progress after 2 seconds
-        setTimeout(() => {
-          setUploading(false);
-          setUploadProgress('');
-        }, 2000);
+        scheduleReset(2000);
         return result;
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Upload failed';
         setUploadProgress(`✗ ${message}`);
-        setTimeout(() => {
-          setUploading(false);
-          setUploadProgress('');
-        }, 3000);
+        pushToast({ type: 'error', title: 'Upload failed', message });
+        scheduleReset(3000);
         throw err;
       }
     },
-    [loadDocuments],
+    [loadDocuments, scheduleReset],
   );
 
   const remove = useCallback(
@@ -65,8 +79,13 @@ export function useDocuments() {
       try {
         await apiDeleteDocument(docId);
         await loadDocuments();
+        pushToast({ type: 'success', title: 'Document deleted' });
       } catch (err) {
-        console.error('Failed to delete document:', err);
+        pushToast({
+          type: 'error',
+          title: 'Delete failed',
+          message: err instanceof Error ? err.message : 'Could not delete document',
+        });
       }
     },
     [loadDocuments],

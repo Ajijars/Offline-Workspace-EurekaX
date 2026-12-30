@@ -19,7 +19,7 @@ from app.db.database import async_session
 
 logger = logging.getLogger(__name__)
 
-MYSQL_URL = "mysql+pymysql://root:root@localhost:3307/mysql"
+MYSQL_URL = os.getenv("EUREKAX_WATCHDOG_MYSQL_URL", "").strip()
 DATA_DIR = Path("data")
 
 
@@ -67,7 +67,10 @@ class AutoIngestHandler(FileSystemEventHandler):
                 else:
                     df = pd.read_excel(path)
                 
-                # Push to MySQL
+                # Push to MySQL when configured
+                if not MYSQL_URL:
+                    logger.info("[Watchdog] EUREKAX_WATCHDOG_MYSQL_URL not configured; skipping MySQL ingest")
+                    return
                 engine = create_engine(MYSQL_URL)
                 df.to_sql(table_name, engine, if_exists="replace", index=False)
                 engine.dispose()
@@ -84,37 +87,40 @@ class AutoIngestHandler(FileSystemEventHandler):
                 if isinstance(data, dict):
                     data = [data]
                 
-                # Push to MongoDB
-                if mongodb_service.db is not None:
-                    collection = mongodb_service.db[table_name]
-                    await collection.delete_many({}) # Replace
-                    if data:
-                        await collection.insert_many(data)
-                        await self._register_catalog(table_name, "MongoDB (Auto-Ingested)", "mongodb")
-                        logger.info(f"[Watchdog] Ingested {path.name} into MongoDB collection '{table_name}'")
+                # Push to MongoDB (sync PyMongo client wrapped in thread)
+                if mongodb_service._client is not None:
+                    db_name = os.getenv("MONGODB_DEFAULT_DB", "").strip() or "eurekax"
+                    collection = mongodb_service._client[db_name][table_name]
+
+                    def _replace_mongo_docs():
+                        collection.delete_many({})
+                        if data:
+                            collection.insert_many(data)
+
+                    await asyncio.to_thread(_replace_mongo_docs)
+                    await self._register_catalog(table_name, "MongoDB (Auto-Ingested)", "mongodb")
+                    logger.info(f"[Watchdog] Ingested {path.name} into MongoDB collection '{table_name}'")
                 else:
-                    logger.error("[Watchdog] MongoDB not connected")
+                    logger.warning("[Watchdog] MongoDB not connected; skipping JSON auto-ingest")
                     
         except Exception as e:
             logger.error(f"[Watchdog] Failed to process {path.name}: {e}")
         finally:
-            if path in self.processing:
-                self.processing.remove(path)
+            self.processing.discard(path)
 
     async def _register_catalog(self, table_name: str, desc: str, source: str):
-        # Find data source ID
+        # Find data source ID using catalog_service's actual API
         async with async_session() as db:
-            sources = await catalog_service.get_data_sources(db)
-            source_id = next((s["id"] for s in sources if s["type"] == source), None)
-            
+            sources = await catalog_service.list_sources(db)
+            source_id = next((s["id"] for s in sources if s.get("source_type") == source), None)
+
             if source_id:
-                # Add entry
-                await catalog_service.create_catalog_entry(
+                await catalog_service.add_entry(
                     db,
                     data_source_id=source_id,
                     table_name=table_name,
                     description=f"{desc}. Auto-inferred schema.",
-                    tags=["auto-ingested"]
+                    tags="auto-ingested",
                 )
 
 
