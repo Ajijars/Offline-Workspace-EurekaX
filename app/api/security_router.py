@@ -4,6 +4,7 @@ Security API Router — guardrail policies, alerts, anomaly management.
 
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,9 +19,13 @@ logger = logging.getLogger(__name__)
 security_router = APIRouter(prefix="/api/security", tags=["Security"])
 
 
+class ScanTextRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=100_000)
+
+
 @security_router.get("/policies")
-async def get_policies(user: User = Depends(get_current_user)):
-    """Get current security policies configuration."""
+async def get_policies(admin: User = Depends(require_admin)):
+    """Get current security policies configuration (admin only)."""
     return {
         "guardrails": guardrails.get_policy(),
         "query_sanitizer": query_sanitizer.get_policy(),
@@ -54,14 +59,25 @@ async def resolve_alert(
 
 
 @security_router.post("/scan/input")
-async def scan_input(text: str, user: User = Depends(get_current_user)):
-    """Scan text for prompt injection (for testing)."""
-    result = guardrails.scan_input(text)
-    return {"is_safe": result.is_safe, "violations": result.violations}
+async def scan_input(body: ScanTextRequest, user: User = Depends(get_current_user)):
+    """Scan text for prompt injection with explainable risk scoring (JSON body prevents URL log leakage)."""
+    result = guardrails.scan_input(body.text)
+    return {
+        "is_safe": result.is_safe,
+        "risk_score": result.risk_score,
+        "reason": result.reason,
+        "violations": result.violations,
+    }
 
 
 @security_router.post("/scan/output")
-async def scan_output(text: str, user: User = Depends(get_current_user)):
-    """Scan text for PII/sensitive data (for testing)."""
-    result = guardrails.scan_output(text, role=user.role)
-    return {"is_safe": result.is_safe, "violations": result.violations, "sanitized": result.sanitized_text}
+async def scan_output(body: ScanTextRequest, user: User = Depends(get_current_user)):
+    """Scan text for PII/sensitive data with explainable risk scoring (JSON body prevents URL log leakage)."""
+    result = guardrails.scan_output(body.text, role=user.role)
+    return {
+        "is_safe": result.is_safe,
+        "risk_score": result.risk_score,
+        "reason": result.reason,
+        "violations": result.violations,
+        "sanitized": result.sanitized_text,
+    }

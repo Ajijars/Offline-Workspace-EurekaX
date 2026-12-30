@@ -26,7 +26,11 @@ Public API:
     run_agent_workflow   – async convenience wrapper
 """
 
+import asyncio
 import logging
+import sqlite3
+import threading
+from pathlib import Path
 from typing import Any
 
 from langgraph.graph import StateGraph, START, END
@@ -66,8 +70,79 @@ async def final_response_node(state: AgentState) -> AgentState:
 # Build & Compile Graph
 # ──────────────────────────────────────────────
 
-def _build_graph() -> Any:
+def _build_checkpointer(db_path: str | None = None):
+    """
+    Create a persistent SQLite LangGraph checkpointer (survives server restarts)
+    that supports both sync (`get_state`/`put`) and async (`ainvoke`/`astream`)
+    graph execution safely without binding an aiosqlite handle to a single loop.
+    Uses ':memory:' / MemorySaver only when explicitly requested or unavailable.
+    """
+    from app.config import get_settings
+    target = db_path if db_path is not None else get_settings().LANGGRAPH_CHECKPOINT_DB
+    if not target or target == ":memory:":
+        return MemorySaver(), None
+    try:
+        from langgraph.checkpoint.sqlite import SqliteSaver
+
+        class _AsyncCompatSqliteSaver(SqliteSaver):
+            def __init__(self, conn: sqlite3.Connection):
+                super().__init__(conn)
+                self._async_lock = threading.RLock()
+
+            def _locked(self, fn, *args, **kwargs):
+                with self._async_lock:
+                    return fn(*args, **kwargs)
+
+            async def aget(self, config):
+                return await asyncio.to_thread(self._locked, self.get, config)
+
+            async def aget_tuple(self, config):
+                return await asyncio.to_thread(self._locked, self.get_tuple, config)
+
+            async def alist(self, config, *, filter=None, before=None, limit=None):
+                items = await asyncio.to_thread(
+                    self._locked,
+                    lambda: list(self.list(config, filter=filter, before=before, limit=limit)),
+                )
+                for item in items:
+                    yield item
+
+            async def aput(self, config, checkpoint, metadata, new_versions):
+                return await asyncio.to_thread(
+                    self._locked, self.put, config, checkpoint, metadata, new_versions
+                )
+
+            async def aput_writes(self, config, writes, task_id, task_path=""):
+                return await asyncio.to_thread(
+                    self._locked, self.put_writes, config, writes, task_id, task_path
+                )
+
+            async def adelete_thread(self, thread_id):
+                return await asyncio.to_thread(self._locked, self.delete_thread, thread_id)
+
+        resolved = Path(target)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(resolved), check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        saver = _AsyncCompatSqliteSaver(conn)
+        saver.setup()
+        logger.info("[Graph] Using async-compatible persistent SQLite checkpointer at %s", resolved)
+        return saver, conn
+    except Exception as exc:
+        logger.warning(
+            "[Graph] Persistent SQLite checkpointer unavailable (%s); falling back to ephemeral MemorySaver.",
+            type(exc).__name__,
+        )
+        return MemorySaver(), None
+
+
+_checkpoint_conn: sqlite3.Connection | None = None
+
+
+def _build_graph(checkpoint_db: str | None = None) -> Any:
     """Construct and compile the LangGraph StateGraph."""
+    global _checkpoint_conn
     graph = StateGraph(AgentState)
 
     # Nodes
@@ -114,10 +189,12 @@ def _build_graph() -> Any:
 
     graph.add_edge("final_response", END)
 
-    # Use MemorySaver for Human-in-the-loop (HITL) checkpointing
-    memory = MemorySaver()
+    # Use persistent SQLite checkpointer for HITL pauses & restart recovery
+    checkpointer, conn = _build_checkpointer(checkpoint_db)
+    if checkpoint_db is None:
+        _checkpoint_conn = conn
     return graph.compile(
-        checkpointer=memory, 
+        checkpointer=checkpointer, 
         interrupt_before=["file_agent", "code_agent"]
     )
 
@@ -134,7 +211,13 @@ except Exception as _e:
 # Public Workflow Runner
 # ──────────────────────────────────────────────
 
-def _initial_state(query: str, file_paths: list[str] | None, images: list[str] | None = None, history: list = None) -> AgentState:
+def _initial_state(
+    query: str,
+    file_paths: list[str] | None,
+    images: list[str] | None = None,
+    history: list | None = None,
+    metadata: dict | None = None,
+) -> AgentState:
     return {
         "messages": history or [],
         "user_query": query,
@@ -146,7 +229,7 @@ def _initial_state(query: str, file_paths: list[str] | None, images: list[str] |
         "images": images or [],
         "plan": [],
         "error": None,
-        "metadata": {},
+        "metadata": metadata or {},
     }
 
 
@@ -161,28 +244,28 @@ def _result_from_state(final_state: dict) -> dict:
     }
 
 
+def _scoped_thread_id(thread_id: str, metadata: dict | None = None) -> str:
+    """Bind LangGraph checkpoint thread_id to authenticated owner/tenant to prevent HITL hijacking."""
+    meta = metadata or {}
+    user_id = str(meta.get("user_id") or "").strip()
+    tenant_id = str(meta.get("tenant_id") or "default").strip()
+    raw = str(thread_id or "default_thread").strip() or "default_thread"
+    if not user_id:
+        return f"anon::{tenant_id}::{raw}"
+    return f"{tenant_id}::{user_id}::{raw}"
+
+
 async def run_agent_workflow(
     query: str,
     file_paths: list[str] | None = None,
     images: list[str] | None = None,
-    history: list = None,
+    history: list | None = None,
     thread_id: str = "default_thread",
+    resume: bool = False,
+    metadata: dict | None = None,
 ) -> dict:
     """
-    Run the full multi-agent workflow for a user query.
-
-    Args:
-        query:      The user's natural language question.
-        file_paths: Optional list of uploaded file paths agents can access.
-        thread_id:  The thread identifier for checkpointer state.
-
-    Returns:
-        Dict with:
-            answer       – Final natural language answer
-            intent       – Detected intent class
-            active_agent – Name of the agent that generated the answer
-            agent_steps  – Ordered list of execution steps (for UI trace)
-            error        – Error message if workflow failed
+    Run the full multi-agent workflow for a user query with owner-scoped HITL checkpoints.
     """
     if agent_graph is None:
         return {
@@ -191,15 +274,79 @@ async def run_agent_workflow(
             "active_agent": "none",
             "agent_steps": [],
             "error": "Graph not compiled",
+            "metadata": {},
+            "paused": False,
+            "pending_node": None,
         }
 
-    initial_state = _initial_state(query, file_paths, images, history)
-    config = {"configurable": {"thread_id": thread_id}}
+    scoped_id = _scoped_thread_id(thread_id, metadata)
+    config = {"configurable": {"thread_id": scoped_id}}
+
+    # Boundary 7: attenuate caller capability token before delegating to LangGraph agents
+    from app.services.aegis_bridge import aegis_bridge
+    if aegis_bridge.enabled and (metadata or {}).get("capability_token"):
+        deleg = aegis_bridge.delegate_token(
+            str(metadata["capability_token"]),
+            agent_id="langgraph_orchestrator",
+            ttl_seconds=300,
+        )
+        if deleg.get("decision") == "BLOCK" or not deleg.get("token"):
+            return {
+                "answer": deleg.get("reason") or "Agent delegation denied by AEGIS.",
+                "intent": "error",
+                "active_agent": "none",
+                "agent_steps": [],
+                "error": deleg.get("reason") or "Delegation denied",
+                "metadata": {},
+                "paused": False,
+                "pending_node": None,
+            }
+        metadata = {**metadata, "capability_token": deleg["token"]}
+
+    if resume:
+        existing = agent_graph.get_state(config)
+        owner_id = ((existing.values or {}).get("metadata") or {}).get("user_id") if existing else None
+        caller_id = (metadata or {}).get("user_id")
+        if not existing or not existing.next:
+            return {
+                "answer": "No pending approval checkpoint found for this thread.",
+                "intent": "error",
+                "active_agent": "none",
+                "agent_steps": [],
+                "error": "No pending checkpoint",
+                "metadata": {},
+                "paused": False,
+                "pending_node": None,
+            }
+        if owner_id and caller_id and owner_id != caller_id:
+            return {
+                "answer": "Access denied: you do not own this approval thread.",
+                "intent": "error",
+                "active_agent": "none",
+                "agent_steps": [],
+                "error": "Thread ownership mismatch",
+                "metadata": {},
+                "paused": False,
+                "pending_node": None,
+            }
+
+    input_data = None if resume else _initial_state(query, file_paths, images, history, metadata=metadata)
 
     try:
-        logger.info(f"[Workflow] Starting for query: {query[:80]!r}")
-        final_state = await agent_graph.ainvoke(initial_state, config=config)
-        return _result_from_state(final_state)
+        logger.info(f"[Workflow] Starting for query: {query[:80]!r} (thread={scoped_id})")
+        final_state = await agent_graph.ainvoke(input_data, config=config)
+        snapshot = agent_graph.get_state(config)
+        if snapshot and snapshot.next:
+            pending = snapshot.next[0]
+            res = _result_from_state(final_state)
+            res["paused"] = True
+            res["pending_node"] = pending
+            res["answer"] = res["answer"] or f"Paused for user approval before {pending} executes."
+            return res
+        res = _result_from_state(final_state)
+        res["paused"] = False
+        res["pending_node"] = None
+        return res
     except Exception as e:
         logger.error(f"[Workflow] Execution failed: {e}", exc_info=True)
         return {
@@ -209,6 +356,8 @@ async def run_agent_workflow(
             "agent_steps": [],
             "error": str(e),
             "metadata": {},
+            "paused": False,
+            "pending_node": None,
         }
 
 
@@ -216,13 +365,14 @@ async def stream_agent_workflow(
     query: str,
     file_paths: list[str] | None = None,
     images: list[str] | None = None,
-    history: list = None,
+    history: list | None = None,
     thread_id: str = "default_thread",
     resume: bool = False,
+    metadata: dict | None = None,
 ):
     """
     Stream graph node updates as they complete.
-    Supports Human-in-the-loop (HITL) pause and resume.
+    Supports owner-scoped Human-in-the-loop (HITL) pause and resume.
     """
     if agent_graph is None:
         yield {
@@ -234,11 +384,37 @@ async def stream_agent_workflow(
 
     seen_steps = 0
     last_state: dict = {}
-    config = {"configurable": {"thread_id": thread_id}}
+    scoped_id = _scoped_thread_id(thread_id, metadata)
+    config = {"configurable": {"thread_id": scoped_id}}
+
+    # Boundary 7: attenuate caller capability token before delegating to LangGraph agents
+    from app.services.aegis_bridge import aegis_bridge
+    if aegis_bridge.enabled and (metadata or {}).get("capability_token"):
+        deleg = aegis_bridge.delegate_token(
+            str(metadata["capability_token"]),
+            agent_id="langgraph_orchestrator",
+            ttl_seconds=300,
+        )
+        if deleg.get("decision") == "BLOCK" or not deleg.get("token"):
+            yield {"type": "error", "error": deleg.get("reason") or "Agent delegation denied by AEGIS.", "done": True}
+            return
+        metadata = {**metadata, "capability_token": deleg["token"]}
 
     try:
-        # If resuming, pass None to continue from the saved checkpoint
-        input_data = None if resume else _initial_state(query, file_paths, images, history)
+        if resume:
+            existing = agent_graph.get_state(config)
+            owner_id = ((existing.values or {}).get("metadata") or {}).get("user_id") if existing else None
+            caller_id = (metadata or {}).get("user_id")
+            if not existing or not existing.next:
+                yield {"type": "error", "error": "No pending approval checkpoint found for this thread.", "done": True}
+                return
+            if owner_id and caller_id and owner_id != caller_id:
+                yield {"type": "error", "error": "Access denied: you do not own this approval thread.", "done": True}
+                return
+            seen_steps = len((existing.values or {}).get("agent_steps") or [])
+            input_data = None
+        else:
+            input_data = _initial_state(query, file_paths, images, history, metadata=metadata)
 
         async for update in agent_graph.astream(input_data, config=config):
             for _node, node_state in update.items():
@@ -269,6 +445,7 @@ async def stream_agent_workflow(
             "answer": result["answer"],
             "intent": result["intent"],
             "active_agent": result["active_agent"],
+            "metadata": result.get("metadata", {}),
             "done": True,
             "error": result.get("error"),
         }
